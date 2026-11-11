@@ -122,3 +122,7 @@ lib
 lib-esm
 
 .yalc
+
+# Generated training datasets (see docs/jres-dataset-plan.md)
+dataset*/
+dataset-smoke*/
