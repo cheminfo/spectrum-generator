@@ -1551,6 +1551,61 @@ function checkDataset() {
     const renderPeaks = e.peaks.map(manifestPeakToRender);
     const { flat: cleanFlat } = renderZ(renderPeaks);
     const expectedLabelled = auditLabels(renderPeaks, cleanFlat, nx, ny, C.aMin, C.auditSigma);
+    // Independent ownership assertion. The audit derives `labelled` from the clean
+    // render; this re-derives the property the audit exists to guarantee — a labelled
+    // peak must be the top contributor at some local maximum of the clean render inside
+    // its own reach (2Γ) — with its own maxima scan and its own neighbour search, so a
+    // wrong ownership rule cannot certify itself. (The nearest-centre rule this
+    // replaced fails here: b0 peak 1285 was labelled while contributing 9.2× less than
+    // its neighbour at its own apex, and it owned no maximum at all.)
+    const ownThr = C.aMin * C.auditSigma;
+    const ownIsMax = new Uint8Array(len);
+    for (let i = 0; i < ny; i++) {
+      for (let j = 0; j < nx; j++) {
+        const v = cleanFlat[i * nx + j];
+        if (v < ownThr) continue;
+        let ok = 1;
+        for (let di = -2; di <= 2 && ok; di++) {
+          const ii = i + di;
+          if (ii < 0 || ii >= ny) continue;
+          for (let dj = -2; dj <= 2; dj++) {
+            const jj = j + dj;
+            if (jj < 0 || jj >= nx) continue;
+            if (cleanFlat[ii * nx + jj] > v) { ok = 0; break; }
+          }
+        }
+        if (ok) ownIsMax[i * nx + j] = 1;
+      }
+    }
+    const ownHash = new SpatialHash();
+    renderPeaks.forEach((peak, k) => ownHash.insert(k, peak));
+    const ownsCleanMaximum = (index) => {
+      const p = renderPeaks[index];
+      const c0 = Math.round(p.x), r0 = Math.round(p.y);
+      const rx = Math.max(2, Math.ceil(2 * p.gx));
+      const ry = Math.max(2, Math.ceil(2 * p.gy));
+      for (let di = -ry; di <= ry; di++) {
+        const ii = r0 + di;
+        if (ii < 0 || ii >= ny) continue;
+        for (let dj = -rx; dj <= rx; dj++) {
+          const jj = c0 + dj;
+          if (jj < 0 || jj >= nx) continue;
+          if (!ownIsMax[ii * nx + jj]) continue;
+          const dx = (p.x - jj) / p.gx, dy = (p.y - ii) / p.gy;
+          const own = p.A * Math.exp(-4 * Math.LN2 * (dx * dx + dy * dy));
+          let other = 0;
+          ownHash.forEachNear(p.x, p.y, 2 * p.gx, 2 * p.gy, (k) => {
+            if (k === index) return;
+            const q = renderPeaks[k];
+            const qx = (q.x - jj) / q.gx, qy = (q.y - ii) / q.gy;
+            const val = q.A * Math.exp(-4 * Math.LN2 * (qx * qx + qy * qy));
+            if (val > other) other = val;
+          });
+          if (own >= other) return true;
+        }
+      }
+      return false;
+    };
     // 1) independently audit targets, then re-derive sub-pixel label bytes
     const expected = new Uint8Array(len);
     const union = new Set();
@@ -1562,6 +1617,9 @@ function checkDataset() {
       const shouldLabel = expectedLabelled.has(renderPeaks[index]);
       if ((p.labelled !== false) !== shouldLabel) {
         err(id, `label audit flag mismatch at peak ${index}: expected ${shouldLabel}`);
+      }
+      if (shouldLabel && !ownsCleanMaximum(index)) {
+        err(id, `labelled peak ${index} owns no clean-render maximum of its own`);
       }
       if (!shouldLabel) continue;
       const cols = axisPixelSet(p.xPts), rows = axisPixelSet(p.yPts);
@@ -1643,12 +1701,14 @@ function checkDataset() {
         for (const [i, j] of ghosts) {
           const a = e.peaks[i], b = e.peaks[j];
           if (a.clusterId >= 0 && a.clusterId === b.clusterId) continue;
-          const weak = a.A <= b.A ? i : j;
-          if (expectedLabelled.has(renderPeaks[weak])) {
-            err(id, `cross-unit ghost target at peak ${weak}`);
-          } else {
-            ghostCrossTotal++;
-          }
+          // An accidental coincidence between two UNRELATED units is not a defect by
+          // itself: the pair being closer than dVisible with a large amplitude ratio
+          // says nothing about whether the weak peak owns its own maximum (measured:
+          // 4 of 5 such pairs in b0 have a legitimate label — the narrow-vs-wide
+          // geometry makes max(Γ) exaggerate the overlap). The defect it was proxying
+          // for — a labelled peak with no maximum of its own — is asserted directly
+          // per peak below.
+          ghostCrossTotal++;
         }
       }
     }
@@ -1747,7 +1807,7 @@ function checkDataset() {
 // ─────────────────────────────────── main ───────────────────────────────────
 let cfg; // effective config (assigned before any function runs)
 
-export { auditLabels };
+export { auditLabels, ownershipMap };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   let cli;
