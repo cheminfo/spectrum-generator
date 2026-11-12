@@ -1134,7 +1134,11 @@ function generateSpectrum(id, cls, meta) {
   // labels: ONLY from peak metadata (sub-pixel rule), independent of noise
   const labels = new Uint8Array(len);
   const ones = new Set();
+  // only peaks that own an 8σ local maximum become targets (see auditLabels)
+  const labelled = auditLabels(meta.peaks, flat, nx, ny, sd);
+  for (const p of meta.peaks) p.labelled = labelled.has(p);
   for (const p of meta.peaks) {
+    if (!p.labelled) continue;
     for (const [row, col] of p.pixelSet) ones.add(row * nx + col);
   }
   for (const k of ones) labels[k] = 1;
@@ -1156,6 +1160,9 @@ function generateSpectrum(id, cls, meta) {
       etaX: p.ex, etaY: p.ey, muXLib: toLibMu(p.ex), muYLib: toLibMu(p.ey),
       factor: p.factor, group: p.group, clusterId: p.clusterId,
       lineIdx: p.lineIdx ?? null, pixelSet: p.pixelSet,
+      // false ⇒ rendered (its mass deforms the visible peak) but not a training
+      // target, because it owns no 8σ local maximum of its own.
+      labelled: p.labelled !== false,
     })),
     overlaps: meta.overlaps,
   };
@@ -1419,6 +1426,8 @@ function checkDataset() {
     const union = new Set();
     const prim = new Map();
     for (const p of e.peaks) {
+      // rendered but not labelled: no 8σ local maximum of its own
+      if (p.labelled === false) continue;
       const cols = axisPixelSet(p.xPts), rows = axisPixelSet(p.yPts);
       for (const row of rows) {
         for (const col of cols) {
