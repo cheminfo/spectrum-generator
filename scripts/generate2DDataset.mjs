@@ -166,6 +166,7 @@ function usage() {
   --ratio-floor <f> weak/strong ratio floor for overlaps (default 0.2)
   --d-visible <f>  overlap threshold in FWHM   (default 2)
   --split <f>      train fraction (4:1 => 0.8)  (default 0.8)
+  --audit-sigma <f> label audit threshold in noise sigmas (default ${CONFIG.auditSigma})
   --check          with --n: generate then validate; alone: validate existing dataset
   -h, --help       show this help`);
 }
@@ -195,6 +196,7 @@ function parseCLI(argv) {
       case '--ratio-floor': out.ratioFloor = Number(next()); break;
       case '--d-visible': out.dVisible = Number(next()); break;
       case '--split': out.trainFraction = Number(next()); break;
+      case '--audit-sigma': out.auditSigma = Number(next()); break;
       case '--check': out.check = true; break;
       case '--help': case '-h': out.help = true; break;
       default: throw new Error(`unknown option: ${a}`);
@@ -229,6 +231,7 @@ function buildConfig(cli) {
   if (cli.trainFraction !== undefined) c.split.trainFraction = cli.trainFraction;
   if (cli.ratioFloor !== undefined) c.overlap.ratioFloor = cli.ratioFloor;
   if (cli.dVisible !== undefined) c.overlap.dVisible = cli.dVisible;
+  if (cli.auditSigma !== undefined) c.auditSigma = cli.auditSigma;
   if (cli.snrScope !== undefined) {
     if (cli.snrScope !== 'overlapping' && cli.snrScope !== 'always') {
       throw new Error('--snr-scope must be overlapping|always');
@@ -281,6 +284,9 @@ function buildConfig(cli) {
   const O = c.overlap;
   if (!(O.ratioFloor > 0 && O.ratioFloor <= 1)) throw new Error('require 0 < ratio-floor ≤ 1');
   if (!(O.dVisible > 0)) throw new Error('require d-visible > 0');
+  if (!Number.isFinite(c.auditSigma) || c.auditSigma <= 0) {
+    throw new Error('require audit-sigma > 0');
+  }
   if (O.hetero.ratioA < 1) throw new Error('require hetero.ratioA ≥ 1');
   if (O.hetero.ratioA > 1 / O.ratioFloor + 1e-9) {
     throw new Error('hetero.ratioA must be ≤ 1/ratioFloor so the guaranteed pair is visible');

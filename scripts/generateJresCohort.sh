@@ -9,13 +9,17 @@
 # asi que 500 espectros son ~10 GB. Se frena antes de empezar una tanda que no
 # entre, dejando lo ya generado en disco.
 #
-# Uso: ./scripts/generateJresCohort.sh [outDir] [nLotes] [porLote] [seedBase]
+# Uso: ./scripts/generateJresCohort.sh [outDir] [nLotes] [porLote] [seedBase] [auditSigma]
+#
+# auditSigma (opcional) es el umbral de la auditoria de etiquetas en sigmas del ruido:
+# se pasa a --audit-sigma. Vacio = el default del script (8).
 set -euo pipefail
 
 out=${1:-dataset-jres500}
 batches=${2:-10}
 size=${3:-50}
 seedBase=${4:-42}
+auditSigma=${5:-}
 minFreeGiB=${MIN_FREE_GIB:-2}
 
 mkdir -p "$out"
@@ -27,7 +31,8 @@ for k in $(seq 0 $((batches - 1))); do
   fi
   echo "=== lote $k seed $((seedBase + k)) libre ${free} GiB $(date +%H:%M:%S)"
   node scripts/generate2DDataset.mjs \
-    --n "$size" --seed $((seedBase + k)) --out "$out/b$k"
+    --n "$size" --seed $((seedBase + k)) --out "$out/b$k" \
+    ${auditSigma:+--audit-sigma "$auditSigma"}
 done
 
 echo "=== fin $(date +%H:%M:%S)"
