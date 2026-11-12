@@ -40,7 +40,7 @@ import { createRandomArray } from 'ml-spectra-processing';
 // ─────────────────── CONFIG (every value CLI-overridable) ───────────────────
 const CONFIG = {
   nSpectra: 1000,
-  peaksTarget: 2600, // target peaks/spectrum (J-multiplet shifts it by ±1)
+  peaksTarget: 2700, // target peaks/spectrum (J-multiplet shifts it by ±1)
   // x = F2 (direct) · y = F1 (indirect, elongated). Matches the native processed
   // Bruker grid of the intersalt J-resolved cohort (300/300 spectra are 256x16384),
   // so inference needs no resampling of the experimental data.
@@ -54,8 +54,35 @@ const CONFIG = {
   aMax: 1,
   // Calibrated on 300 real spectra, pooled over ~574k peaks:
   // Γ_F1 5.99/7.75/9.80 and Γ_F2 5.44/6.70/9.26 (p25/p50/p75), r 0.74/1.17/1.52.
-  rRange: [0.6, 2.0], // r = Γ_F1/Γ_F2, drawn PER PEAK (see buildSpectrumMeta)
+  rRange: [0.6, 2.0], // r = Γ_F1/Γ_F2, truncation bounds around the measured p25-p75
   gammaXRange: [4, 11], // Γ_F2 in grid points (Γ_F1 = r · Γ_F2)
+  // Sampling laws fitted to the pooled distribution of ~574k peaks measured on 300
+  // real J-resolved spectra. Two things make this a CALIBRATION, not a copy:
+  //  1. the real laws are right-skewed (mass at narrow widths, long tail of wide
+  //     peaks), so a uniform cannot match p25/p50/p75 at once;
+  //  2. the estimator (8-sigma local maxima + contiguous FWHM on a rendered profile)
+  //     is COMPRESSIVE: pixel quantisation widens narrow peaks and neighbour overlap
+  //     truncates wide ones, so nominal Γ never equals the measured Γ. The `mu`/`sigma`
+  //     below are the nominal parameters that reproduce the measured percentiles after
+  //     that estimator runs — they are deliberately not the measured percentiles.
+  // gammaXRange and rRange stay as the truncation bounds the checks honour.
+  //
+  // These are the first fitted values and they are the best measured so far. A
+  // second iteration that widened rRange to [0.2,3.5] and raised sigma at the same
+  // time made things WORSE (F1 p75 +39.9%, amplitude median 0.0115): rRange couples
+  // strongly into Γ_F1 p75 through r·Γ_F2, so the correction is not separable and
+  // must be fitted one parameter at a time over more spectra than the 3 used here
+  // (3 spectra put ~2-3% of sampling noise on every percentile, which is the same
+  // order as the residual error being chased).
+  distributions: {
+    // measured p25/p50/p75 = 5.44/6.70/9.26 px
+    gammaX: { mu: Math.log(6.7), sigma: 0.394 },
+    // measured p25/p50/p75 = 0.74/1.17/1.52; r < 1 means Γ_F1 < Γ_F2, which is
+    // real: 25% of peaks sit below r = 0.74
+    r: { mu: Math.log(1.174), sigma: 0.533 },
+    // measured median 0.1% of the maximum, 0.4% of peaks above 10%
+    amplitude: { mu: Math.log(1e-3), sigma: 1.741 },
+  },
   classes: { PG: 0.15, PL: 0.15, MIX: 0.7 }, // fixed counts, seed-shuffled order
   composition: { isolated: 0.4, pairs: 0.4, triples: 0.1, shoulders: 0.1 },
   overlap: {
@@ -423,7 +450,7 @@ function bruteIsolated(p, peaks) {
 
 // ───────────────────────── peak parameter sampling ─────────────────────────
 function samplePeakParams(rng, cls, nextR) {
-  const gx = uniform(rng, cfg.gammaXRange[0], cfg.gammaXRange[1]);
+  const gx = sampleGx(rng, cfg.gammaXRange[0], cfg.gammaXRange[1]);
   const gy = gx * nextR(); // r = Γ_F1 / Γ_F2, freshly drawn for this peak
   let ex = 0, ey = 0;
   if (cls === 'MIX') { ex = sampleEtaAxis(rng); ey = sampleEtaAxis(rng); }
@@ -451,11 +478,11 @@ function buildPairGroup(rng, cls, nextR, kind, guaranteed) {
     const gxLo = cfg.gammaXRange[0], gxHi = cfg.gammaXRange[1];
     partner = samplePeakParams(rng, cls, nextR);
     if (rng() < 0.5) { // base = narrow member
-      base.gx = uniform(rng, gxLo, gxHi / H.ratioW);
-      partner.gx = uniform(rng, H.ratioW * base.gx, gxHi);
+      base.gx = sampleGx(rng, gxLo, gxHi / H.ratioW);
+      partner.gx = sampleGx(rng, H.ratioW * base.gx, gxHi);
     } else { // base = wide member
-      base.gx = uniform(rng, gxLo * H.ratioW, gxHi);
-      partner.gx = uniform(rng, gxLo, base.gx / H.ratioW);
+      base.gx = sampleGx(rng, gxLo * H.ratioW, gxHi);
+      partner.gx = sampleGx(rng, gxLo, base.gx / H.ratioW);
     }
     base.gy = base.gx * nextR(); // each member draws its own r
     partner.gy = partner.gx * nextR();
@@ -587,9 +614,29 @@ function bandBounds(k, bands) {
   const hi = b.hi === null ? cfg.aMax : Math.min(b.hi * cfg.aMin, cfg.aMax);
   return [b.lo * cfg.aMin, hi];
 }
+// Truncated log-normal. Bounds are the ranges the generator already validates, so a
+// sampled value never leaves a legal window; the geometric mean of the bounds is the
+// last-resort fallback if the truncation is too tight to hit in 1000 draws.
+function truncatedLogNormal(rng, mu, sigma, lo, hi) {
+  for (let t = 0; t < 1000; t++) {
+    const u1 = Math.max(rng(), 1e-12);
+    const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * rng());
+    const v = Math.exp(mu + sigma * z);
+    if (v >= lo && v <= hi) return v;
+  }
+  return Math.sqrt(lo * hi);
+}
+// Γ_F2 inside an arbitrary window, never outside gammaXRange
+function sampleGx(rng, lo, hi) {
+  const G = cfg.distributions.gammaX;
+  return truncatedLogNormal(rng, G.mu, G.sigma, lo, hi);
+}
+
 function sampleInBand(rng, k, bands) {
   const [lo, hi] = bandBounds(k, bands);
-  return hi <= lo ? lo : logUniform(rng, lo, hi);
+  if (hi <= lo) return lo;
+  const A = cfg.distributions.amplitude;
+  return truncatedLogNormal(rng, A.mu, A.sigma, lo, hi);
 }
 // exact per-spectrum quota: largest-remainder rounding so Σ q_k = n
 function snrQuotas(n, bands) {
@@ -943,7 +990,10 @@ function buildSpectrumMeta(id, cls, rngS) {
   // r is drawn PER PEAK, not per spectrum: across 300 real J-resolved spectra the
   // per-peak ratio spans 0.68-1.61 WITHIN a single spectrum while the spectrum
   // median moves only 1.9% between samples.
-  const nextR = () => uniform(rngS, cfg.rRange[0], cfg.rRange[1]);
+  const nextR = () => {
+    const R = cfg.distributions.r;
+    return truncatedLogNormal(rngS, R.mu, R.sigma, cfg.rRange[0], cfg.rRange[1]);
+  };
   const peaks = [];
   const overlapsInfo = [];
   const hash = new SpatialHash();
