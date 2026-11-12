@@ -10,7 +10,7 @@
  *   Γ (gammaX / gammaY) = FWHM in grid points, per axis
  *   η (etaX / etaY)      = Lorentzian fraction (shape / tails), per axis
  *                          (η=0 gaussian, η=1 lorentzian; controls ONLY the tails)
- *   r                    = Γ_F1 / Γ_F2 — derived elongation, never sampled directly
+ *   r                    = Γ_F1 / Γ_F2 — drawn per peak, median reported per spectrum
  * Axes (NMR convention): x = F2 (direct, narrow) · y = F1 (indirect, elongated).
  *
  * Key invariants:
@@ -280,6 +280,66 @@ function shuffleInPlace(arr, rng) {
   return arr;
 }
 const clampCoord = (v, nb) => Math.min(Math.max(v, 1), nb - 2);
+// ─────────────── edge margin ───────────────
+// Experimental spectra never contain a peak truncated by the acquisition window. With
+// Γ_F1 up to r_max · Γ_F2,max ≈ 18 px on a 256-row axis, a fixed 1 px (or 2%) margin
+// leaves peaks half outside the window, so the margin is proportional to each peak's Γ.
+const EDGE_MARGIN_K = 1.5;
+function edgeMargin(n, gamma) {
+  return Math.min(Math.floor(EDGE_MARGIN_K * gamma), Math.floor((n - 1) / 3));
+}
+function placeAxis(rng, n, gamma) {
+  const m = edgeMargin(n, gamma);
+  return uniform(rng, m, n - 1 - m);
+}
+// same as clampCoord, but keeps the peak inside its own Γ-margin instead of parking it
+// at 1 / n-2 — that is what left cluster members glued to the acquisition edge.
+function clampCoordMargin(x, n, gamma) {
+  const m = edgeMargin(n, gamma);
+  const hi = Math.max(n - 1 - m, m);
+  return Math.min(Math.max(x, m), hi);
+}
+
+// Label audit: a rendered peak is only a training target if it produces its own 8σ
+// local maximum (5×5 maximum filter, same estimator used to measure the real spectra).
+// Fused peaks stay in the spectrum — their mass is what deforms the visible peak — but
+// labelling them would guarantee a false negative.
+function auditLabels(peaks, flat, nx, ny, sd) {
+  const thr = 8 * sd, R = 1.5;
+  const isMax = new Uint8Array(nx * ny);
+  for (let i = 0; i < ny; i++) {
+    for (let j = 0; j < nx; j++) {
+      const v = flat[i * nx + j];
+      if (v < thr) continue;
+      let ok = 1;
+      for (let di = -2; di <= 2 && ok; di++) {
+        const ii = i + di;
+        if (ii < 0 || ii >= ny) continue;
+        for (let dj = -2; dj <= 2; dj++) {
+          const jj = j + dj;
+          if (jj < 0 || jj >= nx) continue;
+          if (flat[ii * nx + jj] > v) { ok = 0; break; }
+        }
+      }
+      if (ok) isMax[i * nx + j] = 1;
+    }
+  }
+  const keep = new Set();
+  for (const p of peaks) {
+    const r0 = Math.round(p.y), c0 = Math.round(p.x);
+    for (let di = -2; di <= 2; di++) {
+      for (let dj = -2; dj <= 2; dj++) {
+        if (di * di + dj * dj > R * R) continue;
+        const ii = r0 + di, jj = c0 + dj;
+        if (ii < 0 || ii >= ny || jj < 0 || jj >= nx) continue;
+        if (isMax[ii * nx + jj]) { keep.add(p); break; }
+      }
+      if (keep.has(p)) break;
+    }
+  }
+  return keep;
+}
+
 function axisPixelSet(center) {
   const i0 = Math.floor(center);
   const f = center - i0;
@@ -357,9 +417,9 @@ function bruteIsolated(p, peaks) {
 }
 
 // ───────────────────────── peak parameter sampling ─────────────────────────
-function samplePeakParams(rng, cls, r) {
+function samplePeakParams(rng, cls, nextR) {
   const gx = uniform(rng, cfg.gammaXRange[0], cfg.gammaXRange[1]);
-  const gy = gx * r; // r = Γ_F1 / Γ_F2 (derived, never sampled)
+  const gy = gx * nextR(); // r = Γ_F1 / Γ_F2, freshly drawn for this peak
   let ex = 0, ey = 0;
   if (cls === 'MIX') { ex = sampleEtaAxis(rng); ey = sampleEtaAxis(rng); }
   else if (cls === 'PL') { ex = 1; ey = 1; } // PG ⇒ 0/0
@@ -368,15 +428,15 @@ function samplePeakParams(rng, cls, r) {
 
 // controlled pair / shoulder. kind: 'pair' | 'shoulder'. The FIRST pair of every
 // spectrum is the GUARANTEED heterogeneity pair (A + width and, in MIX, shape).
-function buildPairGroup(rng, cls, r, kind, guaranteed) {
+function buildPairGroup(rng, cls, nextR, kind, guaranteed) {
   const O = cfg.overlap, H = O.hetero;
-  const base = samplePeakParams(rng, cls, r);
+  const base = samplePeakParams(rng, cls, nextR);
   if (guaranteed) {
     // keep the weak partner ≥ aMin while ratio ≤ 1/ratioA
     base.A = logUniform(rng, cfg.aMin * H.ratioA, cfg.aMax);
   }
-  base.x = uniform(rng, 4, cfg.nbPoints.x - 5);
-  base.y = uniform(rng, 4, cfg.nbPoints.y - 5);
+  base.x = placeAxis(rng, cfg.nbPoints.x, base.gx);
+  base.y = placeAxis(rng, cfg.nbPoints.y, base.gy);
   let partner = null;
   if (guaranteed) {
     // NOTE: with Γ_F2 ∈ [gxLo, gxHi] the largest possible ratio is gxHi/gxLo ≈ 1.67,
@@ -384,7 +444,7 @@ function buildPairGroup(rng, cls, r, kind, guaranteed) {
     // sampling has a ~58% dead zone (base Γ in the middle: no partner can comply).
     // => sample the pair's Γ JOINTLY, by construction:
     const gxLo = cfg.gammaXRange[0], gxHi = cfg.gammaXRange[1];
-    partner = samplePeakParams(rng, cls, r);
+    partner = samplePeakParams(rng, cls, nextR);
     if (rng() < 0.5) { // base = narrow member
       base.gx = uniform(rng, gxLo, gxHi / H.ratioW);
       partner.gx = uniform(rng, H.ratioW * base.gx, gxHi);
@@ -392,8 +452,8 @@ function buildPairGroup(rng, cls, r, kind, guaranteed) {
       base.gx = uniform(rng, gxLo * H.ratioW, gxHi);
       partner.gx = uniform(rng, gxLo, base.gx / H.ratioW);
     }
-    base.gy = base.gx * r; // r = Γ_F1/Γ_F2 (derived, never sampled)
-    partner.gy = partner.gx * r;
+    base.gy = base.gx * nextR(); // each member draws its own r
+    partner.gy = partner.gx * nextR();
     if (cls === 'MIX') { // |Δη| ≥ 0.3 in some axis — resample η only (keep Γ)
       for (let t = 0; t < 200; t++) {
         const dEta = Math.max(Math.abs(base.ex - partner.ex), Math.abs(base.ey - partner.ey));
@@ -405,12 +465,12 @@ function buildPairGroup(rng, cls, r, kind, guaranteed) {
   } else {
     // secondary overlaps: must differ in width or shape (rejection; always feasible)
     for (let t = 0; t < 400; t++) {
-      const cand = samplePeakParams(rng, cls, r);
+      const cand = samplePeakParams(rng, cls, nextR);
       const ratioW = Math.max(base.gx, cand.gx) / Math.min(base.gx, cand.gx);
       const dEta = Math.max(Math.abs(base.ex - cand.ex), Math.abs(base.ey - cand.ey));
       if (ratioW >= H.softRatioW || dEta >= H.softDeltaEta) { partner = cand; break; }
     }
-    if (!partner) partner = samplePeakParams(rng, cls, r); // practically unreachable
+    if (!partner) partner = samplePeakParams(rng, cls, nextR); // practically unreachable
   }
   let ratio; // weak/strong (base is the strong member)
   if (guaranteed) ratio = logUniform(rng, O.ratioFull[0], 1 / H.ratioA);
@@ -440,44 +500,47 @@ function buildPairGroup(rng, cls, r, kind, guaranteed) {
   const sy = rng() < 0.5 ? 1 : -1;
   let px = base.x + dx * sx;
   let py = base.y + dy * sy;
-  if (px < 1 || px > cfg.nbPoints.x - 2) px = base.x - dx * sx;
-  if (py < 1 || py > cfg.nbPoints.y - 2) py = base.y - dy * sy;
-  partner.x = clampCoord(px, cfg.nbPoints.x);
-  partner.y = clampCoord(py, cfg.nbPoints.y);
+  const mxP = edgeMargin(cfg.nbPoints.x, partner.gx);
+  const myP = edgeMargin(cfg.nbPoints.y, partner.gy);
+  if (px < mxP || px > cfg.nbPoints.x - 1 - mxP) px = base.x - dx * sx;
+  if (py < myP || py > cfg.nbPoints.y - 1 - myP) py = base.y - dy * sy;
+  partner.x = clampCoordMargin(px, cfg.nbPoints.x, partner.gx);
+  partner.y = clampCoordMargin(py, cfg.nbPoints.y, partner.gy);
   return [base, partner];
 }
 
 // triple / cluster; may be built as a J-multiplet instead (same F2, split in F1)
-function buildTripleGroup(rng, cls, r, asMultiplet) {
-  if (asMultiplet) return buildMultiplet(rng, cls, r);
-  const base = samplePeakParams(rng, cls, r);
-  base.x = uniform(rng, 8, cfg.nbPoints.x - 9);
-  base.y = uniform(rng, 8, cfg.nbPoints.y - 9);
+function buildTripleGroup(rng, cls, nextR, asMultiplet) {
+  if (asMultiplet) return buildMultiplet(rng, cls, nextR);
+  const base = samplePeakParams(rng, cls, nextR);
+  base.x = placeAxis(rng, cfg.nbPoints.x, base.gx);
+  base.y = placeAxis(rng, cfg.nbPoints.y, base.gy);
   const members = [base];
   for (let k = 0; k < 2; k++) {
-    const p = samplePeakParams(rng, cls, r);
+    const p = samplePeakParams(rng, cls, nextR);
     const d = logUniform(rng, cfg.overlap.dCluster[0], cfg.overlap.dCluster[1]);
     const gxb = (base.gx + p.gx) / 2, gyb = (base.gy + p.gy) / 2;
     const th = uniform(rng, 0, 2 * Math.PI);
-    p.x = clampCoord(base.x + d * gxb * Math.cos(th), cfg.nbPoints.x);
-    p.y = clampCoord(base.y + d * gyb * Math.sin(th), cfg.nbPoints.y);
+    p.x = clampCoordMargin(base.x + d * gxb * Math.cos(th), cfg.nbPoints.x, p.gx);
+    p.y = clampCoordMargin(base.y + d * gyb * Math.sin(th), cfg.nbPoints.y, p.gy);
     members.push(p);
   }
   return members;
 }
 // J-multiplet: lines share F2 (same chemistry), split along F1 (J, in points)
-function buildMultiplet(rng, cls, r) {
+function buildMultiplet(rng, cls, nextR) {
   const M = cfg.multiplet;
   const pattern = M.patterns[Math.floor(rng() * M.patterns.length)];
   const L = pattern.length;
   const pmax = Math.max(...pattern);
   const pmin = Math.min(...pattern);
   const J = logUniform(rng, M.jRangePts[0], M.jRangePts[1]);
-  const proto = samplePeakParams(rng, cls, r);
+  const proto = samplePeakParams(rng, cls, nextR);
   proto.A = logUniform(rng, (cfg.aMin * pmax) / pmin, cfg.aMax); // weakest line ≥ aMin
   const yMargin = ((L - 1) / 2) * J + 2;
   const x0 = uniform(rng, 2, cfg.nbPoints.x - 3);
-  const y0 = uniform(rng, 1 + yMargin, cfg.nbPoints.y - 2 - yMargin);
+  const yM = Math.max(yMargin, edgeMargin(cfg.nbPoints.y, proto.gy));
+  const y0 = uniform(rng, 1 + yM, cfg.nbPoints.y - 2 - yM);
   return pattern.map((w, k) => ({
     ...proto,
     A: (proto.A * w) / pmax,
@@ -486,12 +549,12 @@ function buildMultiplet(rng, cls, r) {
   }));
 }
 // isolated peaks: > isolatedFwhm·FWHM from every peak in BOTH axes
-function buildIsolated(rng, cls, r, peaks, hash) {
+function buildIsolated(rng, cls, nextR, peaks, hash) {
   let best = null, bestViol = Infinity;
   for (let t = 0; t < 400; t++) {
-    const p = samplePeakParams(rng, cls, r);
-    p.x = uniform(rng, 1, cfg.nbPoints.x - 2);
-    p.y = uniform(rng, 1, cfg.nbPoints.y - 2);
+    const p = samplePeakParams(rng, cls, nextR);
+    p.x = placeAxis(rng, cfg.nbPoints.x, p.gx);
+    p.y = placeAxis(rng, cfg.nbPoints.y, p.gy);
     const v = violationCount(p, peaks, hash);
     if (v === 0) return { peak: p, isolated: true };
     if (v < bestViol) { bestViol = v; best = p; }
@@ -741,6 +804,15 @@ function translateUnitAway(peaks, members, sIdx, rng) {
   vx /= norm;
   vy /= norm;
   const violates = () => {
+    // never translate a unit into the acquisition edge (see edgeMargin)
+    for (const i of members) {
+      const mX = edgeMargin(nx, peaks[i].gx);
+      const mY = edgeMargin(ny, peaks[i].gy);
+      if (
+        peaks[i].x < mX || peaks[i].x > nx - 1 - mX ||
+        peaks[i].y < mY || peaks[i].y > ny - 1 - mY
+      ) return true;
+    }
     for (const i of members) {
       for (let j = 0; j < n; j++) {
         if (j === i || memberSet.has(j) || !overlapping(peaks[i], peaks[j])) continue;
@@ -863,7 +935,10 @@ function repairVisibility(peaks, bandOf, bands, rng, sentinel, isFree) {
 
 // ───────────────────────── per-spectrum assembly ─────────────────────────
 function buildSpectrumMeta(id, cls, rngS) {
-  const r = uniform(rngS, cfg.rRange[0], cfg.rRange[1]);
+  // r is drawn PER PEAK, not per spectrum: across 300 real J-resolved spectra the
+  // per-peak ratio spans 0.68-1.61 WITHIN a single spectrum while the spectrum
+  // median moves only 1.9% between samples.
+  const nextR = () => uniform(rngS, cfg.rRange[0], cfg.rRange[1]);
   const peaks = [];
   const overlapsInfo = [];
   const hash = new SpatialHash();
@@ -882,7 +957,7 @@ function buildSpectrumMeta(id, cls, rngS) {
 
   // 1) controlled pairs — pairs[0] is the guaranteed heterogeneity pair
   for (let g = 0; g < pairGroups; g++) {
-    const [b, p] = buildPairGroup(rngS, cls, r, 'pair', g === 0);
+    const [b, p] = buildPairGroup(rngS, cls, nextR, 'pair', g === 0);
     const i0 = push(b, 'pair', clusterId);
     const i1 = push(p, 'pair', clusterId);
     overlapsInfo.push({ i0, i1, kind: 'pair', guaranteed: g === 0 });
@@ -890,7 +965,7 @@ function buildSpectrumMeta(id, cls, rngS) {
   }
   // 2) extreme shoulders — fused maxima, d < 1·FWHM (MR-Ai §5.1)
   for (let g = 0; g < shoulderGroups; g++) {
-    const [b, p] = buildPairGroup(rngS, cls, r, 'shoulder', false);
+    const [b, p] = buildPairGroup(rngS, cls, nextR, 'shoulder', false);
     const i0 = push(b, 'shoulder', clusterId);
     const i1 = push(p, 'shoulder', clusterId);
     overlapsInfo.push({ i0, i1, kind: 'shoulder', guaranteed: false });
@@ -899,7 +974,7 @@ function buildSpectrumMeta(id, cls, rngS) {
   // 3) triples / clusters (+ J-multiplet replacing the first triple in ~30% MIX)
   for (let g = 0; g < tripleGroups; g++) {
     const asMult = multipletActive && g === 0;
-    const members = buildTripleGroup(rngS, cls, r, asMult);
+    const members = buildTripleGroup(rngS, cls, nextR, asMult);
     const first = peaks.length;
     for (let m = 0; m < members.length; m++) {
       push(members[m], asMult ? 'multiplet' : 'triple', clusterId, asMult ? m : null);
@@ -917,7 +992,7 @@ function buildSpectrumMeta(id, cls, rngS) {
   // 4) isolated peaks fill the target count
   const isoTarget = Math.max(0, N - peaks.length);
   for (let g = 0; g < isoTarget; g++) {
-    const { peak, isolated } = buildIsolated(rngS, cls, r, peaks, hash);
+    const { peak, isolated } = buildIsolated(rngS, cls, nextR, peaks, hash);
     push(peak, isolated ? 'isolated' : 'demoted', -1);
   }
 
@@ -933,6 +1008,18 @@ function buildSpectrumMeta(id, cls, rngS) {
     }
     taken.add(primKey(p));
   }
+  // safety net for anything the movers still left inside its own Γ-margin. It runs
+  // BEFORE applySnrPlan on purpose: repairVisibility translates whole units and would
+  // invalidate any later correction (and break the ghost/isolation invariants).
+  for (const p of peaks) {
+    const mx = edgeMargin(cfg.nbPoints.x, p.gx);
+    const my = edgeMargin(cfg.nbPoints.y, p.gy);
+    const hiX = cfg.nbPoints.x - 1 - mx, hiY = cfg.nbPoints.y - 1 - my;
+    if (p.x < mx) p.x = Math.min(2 * mx - p.x, hiX);
+    else if (p.x > hiX) p.x = Math.max(2 * hiX - p.x, mx);
+    if (p.y < my) p.y = Math.min(2 * my - p.y, hiY);
+    else if (p.y > hiY) p.y = Math.max(2 * hiY - p.y, my);
+  }
   // re-verify isolation after the jitter pass
   for (const p of peaks) {
     if (p.group === 'isolated' && !bruteIsolated(p, peaks)) p.group = 'demoted';
@@ -942,6 +1029,7 @@ function buildSpectrumMeta(id, cls, rngS) {
   // SNR band quotas + overlap visibility invariant (v3): assigns every A from the band
   // plan. Must run AFTER the geometry is final (jitter pass) and BEFORE aMinSpec/factor.
   const ghostAccidental = applySnrPlan(peaks, overlapsInfo, rngS);
+
 
   // finalize: primary pixel + label pixel set (sub-pixel rule, cross product)
   for (const p of peaks) {
@@ -981,7 +1069,11 @@ function buildSpectrumMeta(id, cls, rngS) {
       deltaEta: +Math.max(Math.abs(a.ex - b.ex), Math.abs(a.ey - b.ey)).toFixed(3),
     };
   });
-  return { r, peaks, overlaps, aMinSpec, demoted, ghostAccidental };
+  // spectrum-level r reported in the manifest/checks is now the MEDIAN of the
+  // per-peak ratios; it stays inside rRange by construction.
+  const rSorted = peaks.map((p) => p.gy / p.gx).sort((a, b) => a - b);
+  const rMedian = rSorted[Math.floor(rSorted.length / 2)];
+  return { r: rMedian, peaks, overlaps, aMinSpec, demoted, ghostAccidental };
 }
 
 // ─────────────────────────────── rendering ───────────────────────────────
@@ -1377,7 +1469,12 @@ function checkDataset() {
     for (const p of e.peaks) {
       if (p.A < C.aMin * 0.9 || p.A > C.aMax * 1.001) err(id, `A=${p.A} out of range`);
       if (p.gammaX < C.gammaXRange[0] - 1e-9 || p.gammaX > C.gammaXRange[1] + 1e-9) err(id, 'Γ_F2 out of range');
-      if (Math.abs(p.gammaY - e.r * p.gammaX) > 1e-6) err(id, 'Γ_F1 ≠ r·Γ_F2');
+      // r is drawn PER PEAK: verify each peak's own ratio lies inside rRange. The
+      // spectrum-level e.r is only the median of those ratios, kept for the report.
+      const rr = p.gammaY / p.gammaX;
+      if (rr < C.rRange[0] - 1e-6 || rr > C.rRange[1] + 1e-6) {
+        err(id, `Γ_F1/Γ_F2=${rr} outside rRange`);
+      }
     }
     if (Math.abs(e.peaks.length - C.peaksTarget) > 2) err(id, `peak count ${e.peaks.length} ≠ target ±2`);
     // 5b) SNR band quotas (exact per spectrum) + SD sentinel + visibility invariant (v3)
