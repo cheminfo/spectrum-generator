@@ -358,8 +358,16 @@ function clampCoordMargin(x, n, gamma) {
 // estimator used to measure the real spectra.
 // Fused peaks stay in the spectrum — their mass is what deforms the visible peak — but
 // labelling them would guarantee a false negative.
-function auditLabels(peaks, flat, nx, ny, sd, sigma = cfg?.auditSigma ?? 8) {
-  const thr = sigma * sd, R = 1.5;
+//
+// Ownership of a maximum: the clean render is the SUM of the peaks' own profiles, so a
+// maximum belongs to whichever peak put the most mass on that pixel; distance only
+// breaks exact ties. NOT the nearest peak centre (the first implementation): in a fused
+// pair the maximum can sit closer to the WEAK peak's centre than to the strong one's,
+// and the nearest rule then hands it to a peak contributing a fraction of the height
+// there (measured on the real cohort: 11.6× less than the peak that owns it). That both
+// labels a false target and leaves the true owner unlabelled.
+function ownershipMap(peaks, flat, nx, ny, sd, sigma = cfg?.auditSigma ?? 8) {
+  const thr = sigma * sd;
   const isMax = new Uint8Array(nx * ny);
   for (let i = 0; i < ny; i++) {
     for (let j = 0; j < nx; j++) {
@@ -378,27 +386,40 @@ function auditLabels(peaks, flat, nx, ny, sd, sigma = cfg?.auditSigma ?? 8) {
       if (ok) isMax[i * nx + j] = 1;
     }
   }
-  // Assign each maximum to one nearest peak center. Amplitude and then input
-  // order break ties, so nearby peaks cannot all inherit the same maximum.
+  // Candidates: every peak whose own reach covers the maximum pixel. Two Γ keeps the
+  // truncated tail below ~1e-5·A, so nothing that could win a maximum is skipped.
   const owners = new Map();
   for (const [index, p] of peaks.entries()) {
-    const r0 = Math.round(p.y), c0 = Math.round(p.x);
-    for (let di = -2; di <= 2; di++) {
-      for (let dj = -2; dj <= 2; dj++) {
-        if (di * di + dj * dj > R * R) continue;
-        const ii = r0 + di, jj = c0 + dj;
-        if (ii < 0 || ii >= ny || jj < 0 || jj >= nx) continue;
+    const rx = Math.max(2, Math.ceil(2 * p.gx));
+    const ry = Math.max(2, Math.ceil(2 * p.gy));
+    const c0 = Math.round(p.x), r0 = Math.round(p.y);
+    for (let di = -ry; di <= ry; di++) {
+      const ii = r0 + di;
+      if (ii < 0 || ii >= ny) continue;
+      for (let dj = -rx; dj <= rx; dj++) {
+        const jj = c0 + dj;
+        if (jj < 0 || jj >= nx) continue;
         const key = ii * nx + jj;
         if (!isMax[key]) continue;
+        const dx = (p.x - jj) / p.gx;
+        const dy = (p.y - ii) / p.gy;
+        const value = p.A * Math.exp(-4 * Math.LN2 * (dx * dx + dy * dy));
         const distance = Math.hypot(p.x - jj, p.y - ii);
         const current = owners.get(key);
         if (
-          !current || distance < current.distance ||
-          (distance === current.distance && p.A > peaks[current.index].A)
-        ) owners.set(key, { index, distance });
+          !current || value > current.value ||
+          (value === current.value && distance < current.distance)
+        ) {
+          owners.set(key, { index, value, distance });
+        }
       }
     }
   }
+  return owners;
+}
+
+function auditLabels(peaks, flat, nx, ny, sd, sigma = cfg?.auditSigma ?? 8) {
+  const owners = ownershipMap(peaks, flat, nx, ny, sd, sigma);
   return new Set([...owners.values()].map(({ index }) => peaks[index]));
 }
 

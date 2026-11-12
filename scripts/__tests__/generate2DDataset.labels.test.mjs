@@ -157,12 +157,15 @@ function maxOverPixelSet(flat, nx, keys) {
 
 // ─────────────────────────── tests ───────────────────────────
 describe('generate2DDataset labels on top of peaks', () => {
-  it('assigns a shared maximum to only the nearest peak', () => {
-    const owner = { x: 2, y: 2, A: 1 };
-    const neighbour = { x: 2.6, y: 2, A: 0.1 };
-    const flat = new Float64Array(25);
-    flat[2 * 5 + 2] = 10;
-    expect([...auditLabels([owner, neighbour], flat, 5, 5, 1, 8)]).toEqual([owner]);
+  it('gives a shared maximum to the largest contributor, not to the nearest peak', () => {
+    // El maximo esta en (4,4). El pico DEBIL esta mas cerca (0.8 px contra 2.26 px) pero
+    // el FUERTE pone ~8x mas masa en ese pixel: exactamente la geometria que etiquetaba
+    // mal el pico 1285 del lote b0 cuando la propiedad seguia la distancia al centro.
+    const strong = { x: 2.4, y: 2.4, gx: 6, gy: 6, A: 1 };
+    const weak = { x: 3.2, y: 4.0, gx: 3, gy: 3, A: 0.1 };
+    const flat = new Float64Array(49);
+    flat[4 * 7 + 4] = 10;
+    expect([...auditLabels([strong, weak], flat, 7, 7, 1, 8)]).toEqual([strong]);
   });
 
   it('keeps labels and manifest audit flags independent of output noise', () => {
