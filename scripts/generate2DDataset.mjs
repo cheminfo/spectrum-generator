@@ -83,6 +83,13 @@ const CONFIG = {
     // measured median 0.1% of the maximum, 0.4% of peaks above 10%
     amplitude: { mu: Math.log(1e-3), sigma: 1.741 },
   },
+  // Label audit threshold in noise sigmas: a rendered peak only becomes a training
+  // target if it owns a local maximum of the rendered profile at or above this
+  // multiple of SD. 8 matches the estimator used on the real spectra; lowering it
+  // labels more peaks but re-admits peaks that only fuse into a neighbour's maximum,
+  // which is the false negative the audit exists to remove. See auditLabels() and
+  // scripts/reauditDataset.mjs, which rewrites labels without re-rendering.
+  auditSigma: 8,
   classes: { PG: 0.15, PL: 0.15, MIX: 0.7 }, // fixed counts, seed-shuffled order
   composition: { isolated: 0.4, pairs: 0.4, triples: 0.1, shoulders: 0.1 },
   overlap: {
@@ -332,12 +339,13 @@ function clampCoordMargin(x, n, gamma) {
   return Math.min(Math.max(x, m), hi);
 }
 
-// Label audit: a rendered peak is only a training target if it produces its own 8σ
-// local maximum (5×5 maximum filter, same estimator used to measure the real spectra).
+// Label audit: a rendered peak is only a training target if it produces its own local
+// maximum at or above cfg.auditSigma (default 8σ) on a 5×5 maximum filter, the same
+// estimator used to measure the real spectra.
 // Fused peaks stay in the spectrum — their mass is what deforms the visible peak — but
 // labelling them would guarantee a false negative.
-function auditLabels(peaks, flat, nx, ny, sd) {
-  const thr = 8 * sd, R = 1.5;
+function auditLabels(peaks, flat, nx, ny, sd, sigma = cfg.auditSigma) {
+  const thr = sigma * sd, R = 1.5;
   const isMax = new Uint8Array(nx * ny);
   for (let i = 0; i < ny; i++) {
     for (let j = 0; j < nx; j++) {
