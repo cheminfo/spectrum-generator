@@ -1,0 +1,548 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JRES dataset viewer</title>
+<style>
+  :root { --bg:#f6f7f9; --panel:#fff; --border:#d9dee5; --text:#1f2733; --muted:#6b7686; --accent:#2563eb; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; font:13px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--text); background:var(--bg); }
+  #app { display:flex; height:100vh; }
+  /* ── sidebar ── */
+  #side { width:290px; min-width:290px; border-right:1px solid var(--border); background:var(--panel); display:flex; flex-direction:column; }
+  #side header { padding:10px 12px 8px; border-bottom:1px solid var(--border); }
+  #side header h1 { font-size:14px; margin:0 0 2px; }
+  #meta { color:var(--muted); font-size:11.5px; }
+  #filter { margin:8px 12px 4px; width:calc(100% - 24px); padding:5px 8px; border:1px solid var(--border); border-radius:6px; }
+  #list { overflow-y:auto; flex:1; padding:4px 0; }
+  .item { display:flex; gap:8px; align-items:center; padding:5px 12px; cursor:pointer; border-left:3px solid transparent; }
+  .item:hover { background:#eef2f7; }
+  .item.active { background:#e7eefc; border-left-color:var(--accent); }
+  .item .id { font-variant-numeric:tabular-nums; width:34px; color:var(--muted); }
+  .badge { font-size:10px; font-weight:600; padding:1px 6px; border-radius:8px; color:#fff; }
+  .badge.PG { background:#16a34a; } .badge.PL { background:#dc2626; } .badge.MIX { background:#2563eb; }
+  .item .r { color:var(--muted); font-size:11.5px; margin-left:auto; }
+  .split-tag { font-size:10px; padding:0 4px; border-radius:4px; border:1px solid var(--border); color:var(--muted); }
+  /* ── main ── */
+  #main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  #toolbar { display:flex; flex-wrap:wrap; gap:14px; align-items:center; padding:8px 14px; background:var(--panel); border-bottom:1px solid var(--border); }
+  #toolbar label { display:flex; gap:6px; align-items:center; color:var(--muted); font-size:12px; }
+  #toolbar input[type=range] { width:110px; }
+  #toolbar .val { font-variant-numeric:tabular-nums; color:var(--text); min-width:52px; }
+  #toolbar select { padding:2px 4px; }
+  #toolbar button { padding:4px 10px; border:1px solid var(--border); background:#fff; border-radius:6px; cursor:pointer; }
+  #toolbar button:hover { background:#eef2f7; }
+  #plotWrap { flex:1; position:relative; min-height:0; background:#fff; }
+  #cv, #ov { position:absolute; inset:0; width:100%; height:100%; }
+  #cv { cursor:crosshair; }
+  #ov { pointer-events:none; }
+  #rangeInfo { position:absolute; left:10px; top:8px; font-size:11.5px; color:var(--muted); background:rgba(255,255,255,.78); padding:2px 8px; border-radius:6px; pointer-events:none; font-variant-numeric:tabular-nums; }
+  #busy { position:absolute; right:10px; top:8px; display:none; font-size:11.5px; color:var(--accent); background:rgba(255,255,255,.78); padding:2px 8px; border-radius:6px; }
+  /* ── info panel ── */
+  #info { border-top:1px solid var(--border); background:var(--panel); padding:8px 14px; max-height:230px; overflow-y:auto; }
+  #info h2 { font-size:13px; margin:0 0 4px; }
+  #specInfo { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; }
+  #peaksToggle { cursor:pointer; color:var(--accent); user-select:none; font-size:12px; }
+  #peaksTable { display:none; margin-top:6px; border-collapse:collapse; font-size:11.5px; }
+  #peaksTable.show { display:table; }
+  #peaksTable th, #peaksTable td { border:1px solid var(--border); padding:2px 7px; text-align:right; font-variant-numeric:tabular-nums; }
+  #peaksTable th { background:#eef2f7; position:sticky; top:0; }
+  #peaksTable td.g { text-align:left; }
+  .hint { color:var(--muted); font-size:11px; margin-top:6px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="side">
+    <header>
+      <h1>JRES dataset viewer</h1>
+      <div id="meta">cargando…</div>
+    </header>
+    <input id="filter" placeholder="filtrar: id / PG / PL / MIX …">
+    <div id="list"></div>
+  </aside>
+  <main id="main">
+    <div id="toolbar">
+      <label>niveles <input id="nLevels" type="range" min="4" max="32" value="12"><span class="val" id="nLevelsVal">12</span></label>
+      <label>nivel mín ×SD <input id="lowMult" type="range" min="1" max="50" step="0.5" value="6"><span class="val" id="lowMultVal">6.0×</span></label>
+      <label>nivel máx %zMax <input id="highFrac" type="range" min="5" max="100" value="90"><span class="val" id="highFracVal">90%</span></label>
+      <label>espaciado
+        <select id="spacing"><option value="log">log</option><option value="linear">lineal</option></select>
+      </label>
+      <label><input id="lockLevels" type="checkbox"> fijar niveles</label>
+      <label><input id="showLabels" type="checkbox" checked> labels</label>
+      <label><input id="underlay" type="checkbox" checked> raster</label>
+      <button id="resetZoom">reset zoom</button>
+    </div>
+    <div id="plotWrap">
+      <canvas id="cv"></canvas>
+      <canvas id="ov"></canvas>
+      <div id="rangeInfo"></div>
+      <div id="busy">cargando…</div>
+    </div>
+    <div id="info">
+      <h2 id="specTitle">—</h2>
+      <div id="specInfo"></div>
+      <span id="peaksToggle">▸ mostrar picos</span>
+      <table id="peaksTable"></table>
+      <div class="hint">click + drag: zoom a la región · doble click o «reset zoom»: espectro completo · ejes en puntos de rejilla (x = F2, y = F1, y crece hacia arriba)</div>
+    </div>
+  </main>
+</div>
+<script>
+'use strict';
+// ─────────────────────────── state ───────────────────────────
+const $ = (id) => document.getElementById(id);
+let DATASET = null;            // /api/dataset
+let MANIFEST = [];             // /api/manifest (array, id order)
+const byId = new Map();        // id → manifest entry
+const GRID = { nx: 0, ny: 0 }; // x = columns = F2 · y = rows = F1
+let selectedId = -1;
+let view = null;               // {x0, x1, y0, y1} grid points (y up)
+let lastLevels = null;         // levels cache when "fijar niveles" is on
+let vp = null;                 // last render transform (for pixel↔grid conversion)
+const specCache = new Map();   // id → Float32Array (z[row*nx + col])
+const labelCache = new Map();  // id → Uint8Array
+
+// ─────────────────────────── data loading ───────────────────────────
+async function fetchJSON(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`${url} → ${r.status}`);
+  return r.json();
+}
+async function fetchArray(id, kind) {
+  const cache = kind === 'spectrum' ? specCache : labelCache;
+  if (cache.has(id)) return cache.get(id);
+  const r = await fetch(`/api/${kind}/${String(id).padStart(4, '0')}`);
+  if (!r.ok) throw new Error(`${kind} ${id} → ${r.status}`);
+  const buf = await r.arrayBuffer();
+  const arr = kind === 'spectrum' ? new Float32Array(buf) : new Uint8Array(buf);
+  cache.set(id, arr);
+  return arr;
+}
+// The index carries counts only; the peaks come from the full record on demand.
+// Merging it into the index entry keeps every consumer of `e.peaks` unchanged.
+async function loadRecord(id) {
+  const e = byId.get(id);
+  if (e && e.peaks) return e;
+  const rec = await fetchJSON(`/api/record/${String(id).padStart(4, '0')}`);
+  if (e) {
+    Object.assign(e, rec);
+    byId.set(id, e);
+    return e;
+  }
+  return rec;
+}
+function fullView() {
+  return { x0: 0, x1: GRID.nx, y0: 0, y1: GRID.ny };
+}
+
+// ─────────────────────────── sidebar ───────────────────────────
+let trainSet = new Set();
+function buildSidebar() {
+  const list = $('list');
+  list.innerHTML = '';
+  const f = $('filter').value.trim().toLowerCase();
+  for (const e of MANIFEST) {
+    const text = `${e.id} ${e.class}`;
+    if (f && !text.toLowerCase().includes(f)) continue;
+    const div = document.createElement('div');
+    div.className = 'item' + (e.id === selectedId ? ' active' : '');
+    div.innerHTML =
+      `<span class="id">${String(e.id).padStart(4, '0')}</span>` +
+      `<span class="badge ${e.class}">${e.class}</span>` +
+      `<span class="split-tag">${trainSet.has(e.id) ? 'train' : 'val'}</span>` +
+      `<span class="r">r=${e.r.toFixed(2)} · ${e.nPeaks}p</span>`;
+    div.onclick = () => { if (e.id !== selectedId) select(e.id); };
+    list.appendChild(div);
+  }
+}
+
+// ─────────────────────────── selection + info panel ───────────────────────────
+async function select(id) {
+  selectedId = id;
+  view = fullView();
+  if (!$('lockLevels').checked) lastLevels = null;
+  buildSidebar();
+  $('busy').style.display = 'block';
+  try {
+    await loadRecord(id);
+    updateInfoPanel();
+    await fetchArray(id, 'spectrum');
+    if ($('showLabels').checked) await fetchArray(id, 'labels');
+  } catch (err) {
+    $('specTitle').textContent = `espectro ${id}`;
+    $('specInfo').textContent = `error: ${err.message}`;
+  } finally {
+    $('busy').style.display = 'none';
+  }
+  render();
+}
+function updateInfoPanel() {
+  const e = byId.get(selectedId);
+  if (!e) return;
+  $('specTitle').textContent =
+    `espectro ${String(e.id).padStart(4, '0')} · clase ${e.class}`;
+  if (!e.peaks) {
+    $('specInfo').textContent = 'cargando picos…';
+    return;
+  }
+  const n = e.noise;
+  const groups = {};
+  for (const p of e.peaks) groups[p.group] = (groups[p.group] || 0) + 1;
+  $('specInfo').textContent =
+    `r=${e.r.toFixed(3)} · picos: ${e.peaks.length} ` +
+    `(${Object.entries(groups).map(([g, c]) => `${g} ${c}`).join(', ')})` +
+    (n ? ` · SD=${n.sd.toExponential(2)} · SNR=${n.snr.toFixed(0)}` : ' · sin ruido');
+  buildPeaksTable(e);
+}
+function buildPeaksTable(e) {
+  const t = $('peaksTable');
+  t.innerHTML =
+    '<tr><th>#</th><th>grupo</th><th>A</th><th>Γx</th><th>Γy</th>' +
+    '<th>ηx</th><th>ηy</th><th>col</th><th>row</th></tr>';
+  for (const [k, p] of e.peaks.entries()) {
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      `<td>${k}</td><td class="g">${p.group}</td>` +
+      `<td>${p.A.toPrecision(3)}</td>` +
+      `<td>${p.gammaX.toFixed(2)}</td><td>${p.gammaY.toFixed(2)}</td>` +
+      `<td>${p.etaX.toFixed(2)}</td><td>${p.etaY.toFixed(2)}</td>` +
+      `<td>${p.col}</td><td>${p.row}</td>`;
+    t.appendChild(tr);
+  }
+}
+
+// ─────────────────────────── contour levels ───────────────────────────
+function computeLevels(sd, zMaxVis) {
+  const n = Number($('nLevels').value);
+  const lowMult = Number($('lowMult').value);
+  const highFrac = Number($('highFrac').value) / 100;
+  const mode = $('spacing').value;
+  const low = Math.max(sd * lowMult, zMaxVis * 1e-4);
+  const high = Math.max(low * 1.001, zMaxVis * highFrac);
+  const levels = [];
+  for (let k = 0; k < n; k++) {
+    const t = n === 1 ? 0 : k / (n - 1);
+    levels.push(mode === 'log' ? low * (high / low) ** t : low + (high - low) * t);
+  }
+  return levels;
+}
+function currentLevels(sd, zMaxVis) {
+  if ($('lockLevels').checked && lastLevels) return lastLevels;
+  lastLevels = computeLevels(sd, zMaxVis);
+  return lastLevels;
+}
+
+// ─────────────────────────── marching squares ───────────────────────────
+// Segments in GRID coordinates (x = col, y = row index; y grows downward in
+// the data array, the plot flips it). Corners: TL=1 TR=2 BR=4 BL=8 (in = > level).
+function marchingSquares(z, x0, x1, y0, y1, level) {
+  const segs = [];
+  for (let r = y0; r < y1 - 1; r++) {
+    const off = r * GRID.nx;
+    const offNext = off + GRID.nx;
+    for (let c = x0; c < x1 - 1; c++) {
+      const tl = z[off + c], tr = z[off + c + 1];
+      const br = z[offNext + c + 1], bl = z[offNext + c];
+      let code = 0;
+      if (tl > level) code |= 1;
+      if (tr > level) code |= 2;
+      if (br > level) code |= 4;
+      if (bl > level) code |= 8;
+      if (code === 0 || code === 15) continue;
+      const top = () => [c + (level - tl) / (tr - tl), r];
+      const right = () => [c + 1, r + (level - tr) / (br - tr)];
+      const bottom = () => [c + (level - bl) / (br - bl), r + 1];
+      const left = () => [c, r + (level - tl) / (bl - tl)];
+      switch (code) {
+        case 1: case 14: segs.push([...top(), ...left()]); break;
+        case 2: case 13: segs.push([...top(), ...right()]); break;
+        case 3: case 12: segs.push([...right(), ...left()]); break;
+        case 4: case 11: segs.push([...right(), ...bottom()]); break;
+        case 6: case 9: segs.push([...top(), ...bottom()]); break;
+        case 7: case 8: segs.push([...left(), ...bottom()]); break;
+        case 5: segs.push([...top(), ...left()], [...right(), ...bottom()]); break;
+        case 10: segs.push([...top(), ...right()], [...left(), ...bottom()]); break;
+      }
+    }
+  }
+  return segs;
+}
+
+// ─────────────────────────── rendering ───────────────────────────
+function render() {
+  const wrap = $('plotWrap');
+  const cv = $('cv');
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(50, wrap.clientWidth);
+  const H = Math.max(50, wrap.clientHeight);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    for (const c of [cv, $('ov')]) {
+      c.width = Math.round(W * dpr);
+      c.height = Math.round(H * dpr);
+    }
+  }
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  clearOverlay();
+  vp = null;
+  if (selectedId < 0) return;
+  const z = specCache.get(selectedId);
+  if (!z) return;
+  const e = byId.get(selectedId);
+  const m = { l: 54, r: 12, t: 12, b: 32 };
+  const pw = W - m.l - m.r, ph = H - m.t - m.b;
+  const { x0, x1, y0, y1 } = view;
+  const scale = Math.min(pw / (x1 - x0), ph / (y1 - y0)); // 1:1 aspect
+  const ox = m.l + (pw - (x1 - x0) * scale) / 2;
+  const oy = m.t + (ph - (y1 - y0) * scale) / 2;
+  const px = (gx) => ox + (gx - x0) * scale;
+  const py = (gy) => oy + (y1 - gy) * scale; // y grows upward
+  vp = { ox, oy, scale, x0, y1 }; // for pixel → grid conversion
+  // visible crop (integer, clamped)
+  const cx0 = Math.max(0, Math.floor(x0)), cx1 = Math.min(GRID.nx, Math.ceil(x1));
+  const cy0 = Math.max(0, Math.floor(y0)), cy1 = Math.min(GRID.ny, Math.ceil(y1));
+  let zMaxVis = 0;
+  for (let r = cy0; r < cy1; r++) {
+    const off = r * GRID.nx;
+    for (let c = cx0; c < cx1; c++) { const v = z[off + c]; if (v > zMaxVis) zMaxVis = v; }
+  }
+  const sd = e && e.noise ? e.noise.sd : 0;
+  const levels = currentLevels(sd, zMaxVis);
+  // plot frame
+  ctx.strokeStyle = '#9aa4b1';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(px(x0), py(y1), (x1 - x0) * scale, (y1 - y0) * scale);
+  // grayscale underlay (downsampled raster of z), normalized between the
+  // current contour levels (min → white, max → black) so it responds to the
+  // same sliders as the contour lines (weak peaks emerge as the min level drops)
+  if ($('underlay').checked && zMaxVis > 0) {
+    const stepX = Math.max(1, Math.ceil((cx1 - cx0) / 640));
+    const stepY = Math.max(1, Math.ceil((cy1 - cy0) / 320));
+    const w = Math.ceil((cx1 - cx0) / stepX), h = Math.ceil((cy1 - cy0) / stepY);
+    const offC = document.createElement('canvas');
+    offC.width = w; offC.height = h;
+    const octx = offC.getContext('2d');
+    const img = octx.createImageData(w, h);
+    const lo = Math.min(...levels), hi = Math.max(...levels);
+    const span = Math.max(hi - lo, lo * 1e-9); // clip below lo, saturate above hi
+    for (let j = 0; j < h; j++) {
+      // the plot has y pointing UP but drawImage puts image row 0 at the TOP:
+      // walk the data rows bottom→top so the raster matches the contours
+      const r = Math.max(cy0, cy1 - 1 - j * stepY);
+      for (let i = 0; i < w; i++) {
+        const c = cx0 + i * stepX;
+        const v = r < GRID.ny && c < GRID.nx ? z[r * GRID.nx + c] : 0;
+        const t = Math.min(1, Math.max(0, (v - lo) / span)); // 0=bajo el nivel mín
+        const g = Math.min(255, Math.round(t * 255));
+        const k = (j * w + i) * 4;
+        img.data[k] = 255 - g; img.data[k + 1] = 255 - g; img.data[k + 2] = 255 - g;
+        img.data[k + 3] = 235;
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(offC, px(cx0), py(cy1), (cx1 - cx0) * scale, (cy1 - cy0) * scale);
+  }
+  // contour lines (color: blue → red by level)
+  levels.forEach((level, k) => {
+    const segs = marchingSquares(z, cx0, cx1, cy0, cy1, level);
+    if (!segs.length) return;
+    const t = levels.length === 1 ? 1 : k / (levels.length - 1);
+    ctx.strokeStyle = `hsl(${Math.round(225 * (1 - t))}, 80%, 38%)`;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const s of segs) {
+      ctx.moveTo(px(s[0]), py(s[1]));
+      ctx.lineTo(px(s[2]), py(s[3]));
+    }
+    ctx.stroke();
+  });
+  // labels overlay (crosses at label pixels)
+  if ($('showLabels').checked && labelCache.has(selectedId)) {
+    const lab = labelCache.get(selectedId);
+    ctx.strokeStyle = 'rgba(220,38,38,.85)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    for (let r = cy0; r < cy1; r++) {
+      const off = r * GRID.nx;
+      for (let c = cx0; c < cx1; c++) {
+        if (lab[off + c]) {
+          const X = px(c + 0.5), Y = py(r + 0.5);
+          const d = Math.max(2, scale * 0.8);
+          ctx.moveTo(X - d, Y - d); ctx.lineTo(X + d, Y + d);
+          ctx.moveTo(X - d, Y + d); ctx.lineTo(X + d, Y - d);
+        }
+      }
+    }
+    ctx.stroke();
+  }
+  drawAxes(ctx, px, py, W, H, m);
+  updateRangeInfo();
+}
+
+// ─────────────────────────── axes & overlays ───────────────────────────
+function niceStep(range, targetTicks) {
+  const raw = range / Math.max(1, targetTicks);
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  for (const m of [1, 2, 5, 10]) if (raw <= m * mag) return m * mag;
+  return 10 * mag;
+}
+function drawAxes(ctx, px, py, W, H, m) {
+  ctx.fillStyle = '#6b7686';
+  ctx.strokeStyle = '#e2e6ec';
+  ctx.lineWidth = 1;
+  ctx.font = '10.5px system-ui, sans-serif';
+  const { x0, x1, y0, y1 } = view;
+  // x ticks (bottom)
+  const sx = niceStep(x1 - x0, 10);
+  ctx.textAlign = 'center';
+  for (let t = Math.ceil(x0 / sx) * sx; t <= x1; t += sx) {
+    const X = px(t);
+    ctx.beginPath(); ctx.moveTo(X, py(y1)); ctx.lineTo(X, H - m.b + 4); ctx.stroke();
+    ctx.fillText(String(t), X, H - m.b + 16);
+  }
+  // y ticks (left)
+  const sy = niceStep(y1 - y0, 8);
+  ctx.textAlign = 'right';
+  for (let t = Math.ceil(y0 / sy) * sy; t <= y1; t += sy) {
+    const Y = py(t);
+    ctx.beginPath(); ctx.moveTo(px(x0) - 4, Y); ctx.lineTo(m.l - 6, Y); ctx.stroke();
+    ctx.fillText(String(t), m.l - 8, Y + 3.5);
+  }
+  // axis titles
+  ctx.textAlign = 'center';
+  ctx.fillText('F2 (x, columnas)', m.l + (W - m.l - m.r) / 2, H - 6);
+  ctx.save();
+  ctx.translate(12, m.t + (H - m.t - m.b) / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.fillText('F1 (y, filas)', 0, 0);
+  ctx.restore();
+}
+function updateRangeInfo() {
+  const { x0, x1, y0, y1 } = view;
+  const full = x1 - x0 >= GRID.nx - 1e-9 && y1 - y0 >= GRID.ny - 1e-9;
+  $('rangeInfo').textContent =
+    `x: ${Math.floor(x0)}–${Math.ceil(x1)} · y: ${Math.floor(y0)}–${Math.ceil(y1)}` +
+    (full ? ' (completo)' : ' (zoom)');
+}
+let drag = null; // {ax, ay, bx, by} in canvas CSS pixels
+function clearOverlay() {
+  const ov = $('ov');
+  const ctx = ov.getContext('2d');
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, ov.width, ov.height);
+}
+function drawSelection() {
+  clearOverlay();
+  if (!drag) return;
+  const dpr = window.devicePixelRatio || 1;
+  const ctx = $('ov').getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const x = Math.min(drag.ax, drag.bx), y = Math.min(drag.ay, drag.by);
+  const w = Math.abs(drag.bx - drag.ax), h = Math.abs(drag.by - drag.ay);
+  ctx.strokeStyle = '#dc2626';
+  ctx.setLineDash([5, 4]);
+  ctx.lineWidth = 1.2;
+  ctx.strokeRect(x, y, w, h);
+}
+function canvasPoint(ev) {
+  const rect = $('cv').getBoundingClientRect();
+  return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+}
+function zoomToPixels(ax, ay, bx, by) {
+  if (!vp) return;
+  // pixel → grid (y up)
+  const gxA = vp.x0 + (ax - vp.ox) / vp.scale;
+  const gxB = vp.x0 + (bx - vp.ox) / vp.scale;
+  const gyA = vp.y1 - (ay - vp.oy) / vp.scale;
+  const gyB = vp.y1 - (by - vp.oy) / vp.scale;
+  let x0 = Math.min(gxA, gxB), x1 = Math.max(gxA, gxB);
+  let y0 = Math.min(gyA, gyB), y1 = Math.max(gyA, gyB);
+  const MIN = 4; // avoid degenerate zooms
+  if (x1 - x0 < MIN) { const c = (x0 + x1) / 2; x0 = c - MIN / 2; x1 = c + MIN / 2; }
+  if (y1 - y0 < MIN) { const c = (y0 + y1) / 2; y0 = c - MIN / 2; y1 = c + MIN / 2; }
+  view = { x0, x1, y0, y1 };
+  render();
+}
+
+// ─────────────────────────── events + init ───────────────────────────
+function bindEvents() {
+  $('filter').addEventListener('input', buildSidebar);
+  const levelInputs = ['nLevels', 'lowMult', 'highFrac', 'spacing'];
+  for (const id of levelInputs) {
+    $(id).addEventListener('input', () => {
+      $('nLevelsVal').textContent = $('nLevels').value;
+      $('lowMultVal').textContent = Number($('lowMult').value).toFixed(1) + '×';
+      $('highFracVal').textContent = $('highFrac').value + '%';
+      if (!$('lockLevels').checked) lastLevels = null;
+      render();
+    });
+  }
+  $('lockLevels').addEventListener('change', render);
+  $('underlay').addEventListener('change', render);
+  $('showLabels').addEventListener('change', async () => {
+    if (selectedId >= 0 && $('showLabels').checked) {
+      $('busy').style.display = 'block';
+      try { await fetchArray(selectedId, 'labels'); } finally { $('busy').style.display = 'none'; }
+    }
+    render();
+  });
+  $('resetZoom').addEventListener('click', () => { view = fullView(); render(); });
+  $('peaksToggle').addEventListener('click', () => {
+    peaksShown = !peaksShown;
+    $('peaksToggle').textContent = peaksShown ? '▾ ocultar picos' : '▸ mostrar picos';
+    $('peaksTable').classList.toggle('show', peaksShown);
+  });
+  const cv = $('cv');
+  cv.addEventListener('mousedown', (ev) => {
+    if (ev.button !== 0) return;
+    const p = canvasPoint(ev);
+    drag = { ax: p.x, ay: p.y, bx: p.x, by: p.y };
+    ev.preventDefault();
+  });
+  cv.addEventListener('mousemove', (ev) => {
+    if (!drag) return;
+    const p = canvasPoint(ev);
+    drag.bx = p.x; drag.by = p.y;
+    drawSelection();
+  });
+  window.addEventListener('mouseup', (ev) => {
+    if (!drag) return;
+    const p = canvasPoint(ev);
+    drag.bx = p.x; drag.by = p.y;
+    const dx = Math.abs(drag.bx - drag.ax), dy = Math.abs(drag.by - drag.ay);
+    const d = drag; drag = null;
+    clearOverlay();
+    if (dx < 4 && dy < 4) return; // simple click — no zoom
+    zoomToPixels(Math.min(d.ax, d.bx), Math.min(d.ay, d.by), Math.max(d.ax, d.bx), Math.max(d.ay, d.by));
+  });
+  cv.addEventListener('dblclick', () => { view = fullView(); render(); });
+  window.addEventListener('resize', render);
+}
+let peaksShown = false;
+(async function init() {
+  try {
+    DATASET = await fetchJSON('/api/dataset');
+    MANIFEST = await fetchJSON('/api/manifest');
+    GRID.nx = DATASET.config.nbPoints.x;
+    GRID.ny = DATASET.config.nbPoints.y;
+    for (const e of MANIFEST) byId.set(e.id, e);
+    trainSet = new Set(DATASET.split.train);
+    $('meta').textContent =
+      `${MANIFEST.length} espectros · ${GRID.nx}×${GRID.ny} (x=F2, y=F1) · ` +
+      `split ${DATASET.split.nTrain}/${DATASET.split.nVal}`;
+    bindEvents();
+    buildSidebar();
+    await select(MANIFEST[0].id);
+  } catch (err) {
+    $('meta').textContent = `error: ${err.message}`;
+  }
+})();
+
+</script>
+</body>
+</html>

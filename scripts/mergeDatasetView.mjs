@@ -51,11 +51,10 @@ function parseArgs(argv) {
 
 const { root, out, trim } = parseArgs(process.argv);
 
-// Fields viewer/index.html actually reads. Everything else — above all pixelSet,
-// which is most of the manifest weight — is dropped from the VIEW copy: a full
-// manifest is ~1.1 MB per spectrum, and 500 of them exceed what the server can
-// read and JSON.parse at startup. The dataset directories keep the complete
-// manifest; this file is only for looking at pictures.
+// Fields the viewer reads: the sidebar and info panel need counts and noise, and the
+// peak table needs group/A/gamma/eta/col/row. Everything else — above all pixelSet,
+// which is most of the weight — is dropped from the VIEW copy. The dataset directories
+// keep the complete manifest; this file is only for looking at pictures.
 function trimRecord(rec) {
   return {
     id: rec.id,
@@ -66,11 +65,16 @@ function trimRecord(rec) {
     seed: rec.seed,
     noise: rec.noise ? { sd: rec.noise.sd, snr: rec.noise.snr } : null,
     peaks: (rec.peaks || []).map((p) => ({
+      xPts: p.xPts,
+      yPts: p.yPts,
       col: p.col,
       row: p.row,
       A: p.A,
       gammaX: p.gammaX,
       gammaY: p.gammaY,
+      etaX: p.etaX,
+      etaY: p.etaY,
+      group: p.group,
       labelled: p.labelled !== false,
     })),
   };
@@ -143,6 +147,23 @@ const merged = {
   ...firstDataset,
   config: { ...(firstDataset.config || {}), nSpectra: nRecords },
 };
+// The inherited split only covers the first batch's ids (train: [0..48], nTrain 40), so
+// on the fused view every spectrum past the first batch would be tagged val. Rebuild it
+// over the merged id range with the same trainFraction.
+{
+  const trainFraction = firstDataset.split?.trainFraction ?? 0.8;
+  const step = 37; // coprime with 100 ⇒ an even spread instead of blocks
+  const train = [];
+  for (let id = 0; id < nRecords; id++) {
+    if (((id * step) % 100) / 100 < trainFraction) train.push(id);
+  }
+  merged.split = {
+    trainFraction,
+    nTrain: train.length,
+    nVal: nRecords - train.length,
+    train,
+  };
+}
 await fsp.writeFile(path.join(outDir, 'dataset.json'), JSON.stringify(merged));
 
 console.log('mergeDatasetView');
@@ -151,5 +172,6 @@ console.log(`  spectra    : ${nRecords}`);
 console.log(`  links      : ${nLinks}${nMissing ? ` (${nMissing} missing source files)` : ''}`);
 console.log(`  auditSigma : ${merged.config?.auditSigma ?? 'not recorded (8σ default)'}`);
 console.log(`  manifest   : ${trim ? 'trimmed to the fields the viewer reads' : 'full (--full)'}`);
+console.log(`  split      : ${merged.split.nTrain} train / ${merged.split.nVal} val`);
 console.log(`  out        : ${outDir}`);
 console.log(`  view with  : node scripts/viewDataset.mjs --out ${path.relative(process.cwd(), outDir)} --port 8787`);

@@ -71,21 +71,65 @@ try {
   );
 }
 
-let manifest;
+// The manifest carries every peak — about a megabyte per spectrum — so it is indexed
+// by byte offset instead of parsed into memory. The client fetches /api/manifest for
+// the light index and /api/record/:id for one full record when it needs the peaks.
+// Loading it whole worked for a single 50-spectrum batch and fails for a fused view of
+// 500, both here and in the browser.
+const manifestPath = path.join(datasetDir, 'manifest.jsonl');
+const index = [];
+const offsets = new Map();
+let manifestFd;
 try {
-  const raw = await fs.readFile(
-    path.join(datasetDir, 'manifest.jsonl'),
-    'utf8',
-  );
-  manifest = raw
-    .split('\n')
-    .filter((line) => line.trim().length > 0)
-    .map((line) => JSON.parse(line));
+  manifestFd = await fs.open(manifestPath, 'r');
 } catch {
-  fail(`cannot read manifest.jsonl in ${datasetDir}`);
+  fail(`cannot read ${manifestPath}`);
+}
+function addRecord(lineBuf, start) {
+  const rec = JSON.parse(lineBuf.toString('utf8'));
+  offsets.set(rec.id, { start, length: lineBuf.length });
+  const peaks = rec.peaks || [];
+  index.push({
+    id: rec.id,
+    class: rec.class,
+    r: rec.r,
+    seed: rec.seed,
+    batch: rec.batch,
+    sourceId: rec.sourceId,
+    nPeaks: peaks.length,
+    nLabelled: peaks.reduce((n, p) => (p.labelled === false ? n : n + 1), 0),
+    noise: rec.noise ? { sd: rec.noise.sd, snr: rec.noise.snr } : null,
+  });
+}
+{
+  const chunk = Buffer.allocUnsafe(1 << 20);
+  let position = 0; // file offset where the next read starts
+  let carry = Buffer.alloc(0); // tail of the previous chunk, holding a partial line
+  for (;;) {
+    const { bytesRead } = await manifestFd.read(
+      chunk,
+      0,
+      chunk.length,
+      position,
+    );
+    if (bytesRead === 0) break;
+    const base = position - carry.length; // file offset of buf[0]
+    const buf = carry.length
+      ? Buffer.concat([carry, chunk.subarray(0, bytesRead)])
+      : chunk.subarray(0, bytesRead);
+    let from = 0;
+    let nl;
+    while ((nl = buf.indexOf(10, from)) !== -1) {
+      if (nl > from) addRecord(buf.subarray(from, nl), base + from);
+      from = nl + 1;
+    }
+    carry = Buffer.from(buf.subarray(from));
+    position += bytesRead;
+  }
+  if (carry.length > 0) addRecord(carry, position - carry.length);
 }
 
-const nSpectra = manifest.length;
+const nSpectra = index.length;
 if (nSpectra === 0) fail('manifest.jsonl is empty');
 
 let nFiles = 0;
@@ -159,7 +203,24 @@ async function handle(req, res) {
   }
 
   if (pathname === '/api/manifest') {
-    sendJSON(res, 200, manifest);
+    sendJSON(res, 200, index);
+    return;
+  }
+
+  const recordMatch = pathname.match(/^\/api\/record\/(\d+)$/);
+  if (recordMatch) {
+    const id = Number(recordMatch[1]);
+    const range = offsets.get(id);
+    if (!range) {
+      sendText(res, 404, `record ${id} not found`);
+      return;
+    }
+    const buf = Buffer.allocUnsafe(range.length);
+    await manifestFd.read(buf, 0, range.length, range.start);
+    send(res, 200, buf, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
     return;
   }
 
