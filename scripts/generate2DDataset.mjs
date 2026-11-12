@@ -40,12 +40,22 @@ import { createRandomArray } from 'ml-spectra-processing';
 // ─────────────────── CONFIG (every value CLI-overridable) ───────────────────
 const CONFIG = {
   nSpectra: 1000,
-  peaksTarget: 256, // target peaks/spectrum (J-multiplet shifts it by ±1)
-  nbPoints: { x: 2048, y: 256 }, // x = F2 (direct) · y = F1 (indirect, elongated)
-  aMin: 1e-3, // amplitude floor → log-uniform A ⇒ 3 orders of dynamic range
+  peaksTarget: 2600, // target peaks/spectrum (J-multiplet shifts it by ±1)
+  // x = F2 (direct) · y = F1 (indirect, elongated). Matches the native processed
+  // Bruker grid of the intersalt J-resolved cohort (300/300 spectra are 256x16384),
+  // so inference needs no resampling of the experimental data.
+  nbPoints: { x: 16384, y: 256 },
+  // Renderer shape. gaussian2D is what the dependency actually provides; the
+  // η (Lorentzian fraction) of every peak is still generated and recorded in
+  // the labels, so switching to pseudo-Voigt later does not change the labels.
+  // FWHM — the geometry under test — is identical either way.
+  peakShape: 'gaussian',
+  aMin: 1e-4, // amplitude floor → log-uniform A ⇒ 4 orders of dynamic range
   aMax: 1,
-  rRange: [1, 3], // r = Γ_F1/Γ_F2, continuous per spectrum
-  gammaXRange: [3, 5], // Γ_F2 in grid points (Γ_F1 = r · Γ_F2)
+  // Calibrated on 300 real spectra, pooled over ~574k peaks:
+  // Γ_F1 5.99/7.75/9.80 and Γ_F2 5.44/6.70/9.26 (p25/p50/p75), r 0.74/1.17/1.52.
+  rRange: [0.6, 2.0], // r = Γ_F1/Γ_F2, drawn PER PEAK (see buildSpectrumMeta)
+  gammaXRange: [4, 11], // Γ_F2 in grid points (Γ_F1 = r · Γ_F2)
   classes: { PG: 0.15, PL: 0.15, MIX: 0.7 }, // fixed counts, seed-shuffled order
   composition: { isolated: 0.4, pairs: 0.4, triples: 0.1, shoulders: 0.1 },
   overlap: {
@@ -138,6 +148,7 @@ function parseCLI(argv) {
       case '--a-max': out.aMax = Number(next()); break;
       case '--r-min': out.rMin = Number(next()); break;
       case '--r-max': out.rMax = Number(next()); break;
+      case '--shape': out.peakShape = String(next()); break;
       case '--snr': out.snr = String(next()); break;
       case '--snr-scope': out.snrScope = String(next()); break;
       case '--ratio-floor': out.ratioFloor = Number(next()); break;
@@ -165,6 +176,15 @@ function buildConfig(cli) {
   if (cli.aMax !== undefined) c.aMax = cli.aMax;
   if (cli.rMin !== undefined) c.rRange[0] = cli.rMin;
   if (cli.rMax !== undefined) c.rRange[1] = cli.rMax;
+  if (cli.peakShape !== undefined) c.peakShape = cli.peakShape;
+  // ml-peak-shape-generator@5.6.0 ships only gaussian2D, so asking for a
+  // pseudo-Voigt fails deep inside the renderer. Fail loudly here instead.
+  if (c.peakShape !== 'gaussian') {
+    throw new Error(
+      `peakShape '${c.peakShape}' is not renderable: the installed ` +
+        'ml-peak-shape-generator only provides gaussian2D',
+    );
+  }
   if (cli.trainFraction !== undefined) c.split.trainFraction = cli.trainFraction;
   if (cli.ratioFloor !== undefined) c.overlap.ratioFloor = cli.ratioFloor;
   if (cli.dVisible !== undefined) c.overlap.dVisible = cli.dVisible;
@@ -188,7 +208,10 @@ function buildConfig(cli) {
   if (!Number.isInteger(c.nSpectra) || c.nSpectra < 1) throw new Error('--n must be a positive integer');
   if (!(c.nbPoints.x >= 16 && c.nbPoints.y >= 16)) throw new Error('grid must be >= 16x16');
   if (!(c.aMin > 0 && c.aMax > c.aMin)) throw new Error('require 0 < a-min < a-max');
-  if (!(c.rRange[0] >= 1 && c.rRange[1] > c.rRange[0])) throw new Error('require r-min >= 1 and r-max > r-min');
+  // r < 1 (Γ_F1 narrower than Γ_F2) is physically real: across 300 intersalt J-resolved
+  // spectra, 25% of peaks sit below r = 0.74, so the old "F1 is always the elongated
+  // axis" assumption does not hold on real data. Only positivity and ordering required.
+  if (!(c.rRange[0] > 0 && c.rRange[1] > c.rRange[0])) throw new Error('require 0 < r-min < r-max');
   if (c.peaksTarget < 6) throw new Error('--peaks too small for the group structure');
   // ── SNR band plan sanity (v3) ──
   const B = c.snr.bands;
@@ -975,7 +998,12 @@ function renderZ(peakList) {
       {
         x: p.x, y: p.y, z: p.A,
         fwhm: { x: p.gx, y: p.gy },
-        shape: { kind: 'pseudoVoigt', mu: { x: toLibMu(p.ex), y: toLibMu(p.ey) } },
+        // η (p.ex/p.ey) is generated and recorded in the labels, but cannot be
+        // rendered until a 2D pseudo-Voigt exists (see cfg.peakShape).
+        shape:
+          cfg.peakShape === 'pseudoVoigt'
+            ? { kind: 'pseudoVoigt', mu: { x: toLibMu(p.ex), y: toLibMu(p.ey) } }
+            : { kind: cfg.peakShape },
       },
       { factor: { x: p.factor.x, y: p.factor.y } },
     );
