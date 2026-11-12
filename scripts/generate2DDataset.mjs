@@ -95,9 +95,14 @@ const CONFIG = {
   // Bands are in SNR units (A/SD), ordered strongest → weakest; p must sum to 1.
   snr: {
     bands: [
-      { name: 'solid', lo: 10, hi: null, p: 0.7 }, // SNR > 10
-      { name: 'gray', lo: 3, hi: 10, p: 0.25 }, // 3 < SNR < 10
-      { name: 'detect', lo: 1, hi: 3, p: 0.05 }, // 1 < SNR < 3 (detection limit)
+      { name: 'solid', lo: 10, hi: null, p: 0.84 }, // SNR > 10
+      { name: 'gray', lo: 3, hi: 10, p: 0.15 }, // 3 < SNR < 10
+      // The 1-3σ band exists to host the sentinel peak that pins SD = aMin (and for
+      // realism: real spectra are full of sub-threshold bumps). It used to pollute the
+      // labels, but the label audit now drops every peak without its own 8σ maximum,
+      // so none of these ever becomes a training target. 1% keeps enough candidates
+      // for the sentinel to find an isolated one.
+      { name: 'detect', lo: 1, hi: 3, p: 0.01 }, // sentinel + sub-threshold realism
     ],
     pinSd: true, // sentinel peak ⇒ min(A) === aMin ⇒ SD exact (do not disable in v3)
   },
