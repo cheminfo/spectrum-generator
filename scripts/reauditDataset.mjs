@@ -74,6 +74,9 @@ const srcDir = path.resolve(process.cwd(), out);
 const dataset = JSON.parse(
   (await fsp.readFile(path.join(srcDir, 'dataset.json'), 'utf8').catch(() => fail(`cannot read ${srcDir}/dataset.json`))),
 );
+if (dataset.labelAuditVersion === 2) {
+  fail('labelAuditVersion 2 uses clean-render ownership; regenerate the dataset instead of re-auditing noisy files');
+}
 const nx = dataset.config?.nbPoints?.x;
 const ny = dataset.config?.nbPoints?.y;
 if (!nx || !ny) fail('dataset.json has no config.nbPoints {x, y}');

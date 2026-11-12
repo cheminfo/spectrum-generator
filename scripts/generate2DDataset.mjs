@@ -16,12 +16,13 @@
  * Key invariants:
  *   - grid from=0 → to=nb-1 ⇒ 1 data unit = 1 grid point ⇒ fwhm passed in points
  *   - single library-convention boundary: toLibMu(η) = 1 − η (lib μ = gaussian ratio)
- *   - amplitudes: 3 orders of magnitude + EXACT per-spectrum SNR quotas (CONFIG.snr)
- *     ⇒ the §7.1 distribution (70/25/5) holds by construction, not statistically
+ *   - amplitudes: 4 orders of magnitude + EXACT per-spectrum SNR quotas (CONFIG.snr)
+ *     ⇒ the configured distribution (84/15/1 by default) holds by construction
  *   - noise: gaussian, SD = min(A) = aMin (sentinel peak), added after clean render
- *   - overlapping peaks (dVis < dVisible) satisfy ratioA ≤ 1/ratioFloor (no ghost labels)
- *   - labels derived ONLY from peak metadata (sub-pixel rule 0.25–0.75 per axis,
- *     cross product ⇒ 1/2/4 pixels per peak), never from the noisy signal
+ *   - intended overlaps satisfy ratioA ≤ 1/ratioFloor; accidental overlaps are
+ *     valid only when their weaker peak is not a training target (no ghost labels)
+ *   - labels combine clean-render maximum ownership with metadata-only sub-pixel
+ *     geometry (0.25–0.75 per axis), never the noisy signal
  *
  * Examples:
  *   node scripts/generate2DDataset.mjs --n 5 --out dataset-smoke
@@ -33,6 +34,7 @@
 import { mkdirSync, writeFileSync, readFileSync, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
+import { pathToFileURL } from 'node:url';
 
 import { Spectrum2DGenerator } from 'spectrum-generator';
 import { createRandomArray } from 'ml-spectra-processing';
@@ -150,16 +152,16 @@ const CONFIG = {
 function usage() {
   console.log(`Usage: node scripts/generate2DDataset.mjs [options]
   --n <int>        number of spectra            (default 1000)
-  --nb <WxH>       grid, x=F2 y=F1              (default 2048x256)
-  --peaks <int>    peaks per spectrum (target)  (default 256)
+  --nb <WxH>       grid, x=F2 y=F1              (default ${CONFIG.nbPoints.x}x${CONFIG.nbPoints.y})
+  --peaks <int>    peaks per spectrum (target)  (default ${CONFIG.peaksTarget})
   --seed <int>     master RNG seed              (default 42)
   --out <dir>      output directory             (default dataset)
   --noise <on|off> gaussian noise SD = A_min    (default on)
-  --a-min <f>      amplitude floor              (default 1e-3)
+  --a-min <f>      amplitude floor              (default ${CONFIG.aMin})
   --a-max <f>      amplitude ceiling            (default 1)
-  --r-min <f>      elongation r minimum         (default 1)
-  --r-max <f>      elongation r maximum         (default 3)
-  --snr <a/b/c>    SNR band quotas in %         (default 70/25/5)
+  --r-min <f>      elongation r minimum         (default ${CONFIG.rRange[0]})
+  --r-max <f>      elongation r maximum         (default ${CONFIG.rRange[1]})
+  --snr <a/b/c>    SNR band quotas in %         (default ${CONFIG.snr.bands.map((b) => 100 * b.p).join('/')})
   --snr-scope <s>  ratioFloor scope: overlapping|always (default overlapping)
   --ratio-floor <f> weak/strong ratio floor for overlaps (default 0.2)
   --d-visible <f>  overlap threshold in FWHM   (default 2)
@@ -245,13 +247,22 @@ function buildConfig(cli) {
     });
   }
   if (!Number.isInteger(c.nSpectra) || c.nSpectra < 1) throw new Error('--n must be a positive integer');
-  if (!(c.nbPoints.x >= 16 && c.nbPoints.y >= 16)) throw new Error('grid must be >= 16x16');
+  if (!Number.isInteger(c.nbPoints.x) || !Number.isInteger(c.nbPoints.y) ||
+      c.nbPoints.x < 16 || c.nbPoints.y < 16) {
+    throw new Error('grid dimensions must be integers >= 16');
+  }
+  if (!Number.isFinite(c.split.trainFraction) ||
+      c.split.trainFraction < 0 || c.split.trainFraction > 1) {
+    throw new Error('--split must be a finite number in [0, 1]');
+  }
   if (!(c.aMin > 0 && c.aMax > c.aMin)) throw new Error('require 0 < a-min < a-max');
   // r < 1 (Γ_F1 narrower than Γ_F2) is physically real: across 300 intersalt J-resolved
   // spectra, 25% of peaks sit below r = 0.74, so the old "F1 is always the elongated
   // axis" assumption does not hold on real data. Only positivity and ordering required.
   if (!(c.rRange[0] > 0 && c.rRange[1] > c.rRange[0])) throw new Error('require 0 < r-min < r-max');
-  if (c.peaksTarget < 6) throw new Error('--peaks too small for the group structure');
+  if (!Number.isInteger(c.peaksTarget) || c.peaksTarget < 6) {
+    throw new Error('--peaks must be an integer >= 6');
+  }
   // ── SNR band plan sanity (v3) ──
   const B = c.snr.bands;
   const pSum = B.reduce((s, b) => s + b.p, 0);
@@ -283,6 +294,9 @@ function buildConfig(cli) {
   const weakMembers = pairGroups + shoulderGroups;
   const freePeaks = c.peaksTarget - (2 * weakMembers + 3 * tripleGroups);
   if (freePeaks < 1) throw new Error('composition/peaks inconsistent (no free peaks)');
+  if (quota[quota.length - 1] < 1) {
+    throw new Error('snr.pinSd requires a weakest-band quota of at least one peak');
+  }
   if (quota[quota.length - 1] > freePeaks) {
     throw new Error(
       `snr quota of the weakest band (${quota[quota.length - 1]}) exceeds the free peaks (${freePeaks})`,
@@ -344,7 +358,7 @@ function clampCoordMargin(x, n, gamma) {
 // estimator used to measure the real spectra.
 // Fused peaks stay in the spectrum — their mass is what deforms the visible peak — but
 // labelling them would guarantee a false negative.
-function auditLabels(peaks, flat, nx, ny, sd, sigma = cfg.auditSigma) {
+function auditLabels(peaks, flat, nx, ny, sd, sigma = cfg?.auditSigma ?? 8) {
   const thr = sigma * sd, R = 1.5;
   const isMax = new Uint8Array(nx * ny);
   for (let i = 0; i < ny; i++) {
@@ -364,20 +378,28 @@ function auditLabels(peaks, flat, nx, ny, sd, sigma = cfg.auditSigma) {
       if (ok) isMax[i * nx + j] = 1;
     }
   }
-  const keep = new Set();
-  for (const p of peaks) {
+  // Assign each maximum to one nearest peak center. Amplitude and then input
+  // order break ties, so nearby peaks cannot all inherit the same maximum.
+  const owners = new Map();
+  for (const [index, p] of peaks.entries()) {
     const r0 = Math.round(p.y), c0 = Math.round(p.x);
     for (let di = -2; di <= 2; di++) {
       for (let dj = -2; dj <= 2; dj++) {
         if (di * di + dj * dj > R * R) continue;
         const ii = r0 + di, jj = c0 + dj;
         if (ii < 0 || ii >= ny || jj < 0 || jj >= nx) continue;
-        if (isMax[ii * nx + jj]) { keep.add(p); break; }
+        const key = ii * nx + jj;
+        if (!isMax[key]) continue;
+        const distance = Math.hypot(p.x - jj, p.y - ii);
+        const current = owners.get(key);
+        if (
+          !current || distance < current.distance ||
+          (distance === current.distance && p.A > peaks[current.index].A)
+        ) owners.set(key, { index, distance });
       }
-      if (keep.has(p)) break;
     }
   }
-  return keep;
+  return new Set([...owners.values()].map(({ index }) => peaks[index]));
 }
 
 function axisPixelSet(center) {
@@ -1183,6 +1205,9 @@ function generateSpectrum(id, cls, meta) {
   const { x: nx, y: ny } = cfg.nbPoints;
   const len = nx * ny;
   const { flat, zMax } = renderZ(meta.peaks);
+  // Audit the clean render with the same reference SD in noise-on/off modes.
+  const labelled = auditLabels(meta.peaks, flat, nx, ny, meta.aMinSpec);
+  for (const p of meta.peaks) p.labelled = labelled.has(p);
   const sd = cfg.noise.on ? meta.aMinSpec : 0;
   let noiseSeed = null;
   if (cfg.noise.on) {
@@ -1194,12 +1219,9 @@ function generateSpectrum(id, cls, meta) {
     for (let i = 0; i < len; i++) flat[i] += noise[i];
   }
   const spec32 = new Float32Array(flat);
-  // labels: ONLY from peak metadata (sub-pixel rule), independent of noise
+  // labels: clean-signal ownership + metadata-only sub-pixel geometry
   const labels = new Uint8Array(len);
   const ones = new Set();
-  // only peaks that own an 8σ local maximum become targets (see auditLabels)
-  const labelled = auditLabels(meta.peaks, flat, nx, ny, sd);
-  for (const p of meta.peaks) p.labelled = labelled.has(p);
   for (const p of meta.peaks) {
     if (!p.labelled) continue;
     for (const [row, col] of p.pixelSet) ones.add(row * nx + col);
@@ -1295,7 +1317,7 @@ function accumulate(stats, e) {
   stats.peaks += e.peaks.length;
   for (const p of e.peaks) {
     if (stats.groups[p.group] !== undefined) stats.groups[p.group]++;
-    stats.labelPx[p.pixelSet.length]++;
+    if (p.labelled !== false) stats.labelPx[p.pixelSet.length]++;
   }
   stats.demoted += e.demotedIsolated;
   if (e.noise) {
@@ -1333,7 +1355,8 @@ function printSummary(stats, withDisk) {
   const tot = Math.max(1, stats.peaks);
   const order = ['isolated', 'pair', 'shoulder', 'triple', 'multiplet', 'demoted'];
   console.log(order.map((g) => `${g} ${((100 * (stats.groups[g] || 0)) / tot).toFixed(1)}%`).join(' · '));
-  console.log(`label px/peak: 1px ${((100 * stats.labelPx[1]) / tot).toFixed(0)}% · 2px ${((100 * stats.labelPx[2]) / tot).toFixed(0)}% · 4px ${((100 * stats.labelPx[4]) / tot).toFixed(0)}%`);
+  const labelTotal = Math.max(1, Object.values(stats.labelPx).reduce((sum, count) => sum + count, 0));
+  console.log(`label px/labelled peak: 1px ${((100 * stats.labelPx[1]) / labelTotal).toFixed(0)}% · 2px ${((100 * stats.labelPx[2]) / labelTotal).toFixed(0)}% · 4px ${((100 * stats.labelPx[4]) / labelTotal).toFixed(0)}%`);
   console.log('pairs+shoulders with d < 2 FWHM (MR-Ai §5.4 report), by r bin:');
   cfg.rBins.forEach((b, k) => {
     const s = stats.rBins[k];
@@ -1378,6 +1401,7 @@ function generateDataset() {
   const dj = {
     kind: 'jres-peak-picking-2d',
     version: 2,
+    labelAuditVersion: 2,
     generatedAt: new Date().toISOString(),
     config: snapshotConfig(),
     grid: {
@@ -1393,7 +1417,7 @@ function generateDataset() {
     conventions: {
       axes: 'x = F2 (direct, narrow) · y = F1 (indirect, elongated)',
       eta: 'η = Lorentzian fraction per axis (η=1 → heavy tails); μ_lib = 1 − η',
-      labels: 'sub-pixel rule: frac ∈ [0.25, 0.75] → both adjacent pixels = 1 (per axis, cross product → 1/2/4 px)',
+      labels: 'clean-signal nearest-maximum ownership; sub-pixel frac ∈ [0.25, 0.75] labels both adjacent pixels',
       noise: 'gaussian, SD = A_min of the spectrum, added to the clean render',
     },
     classes: classCounts,
@@ -1471,26 +1495,54 @@ function checkDataset() {
   let failures = 0;
   const err = (id, msg) => { failures++; console.error(`CHECK FAIL [${id}] ${msg}`); };
   const warn = (id, msg) => console.warn(`CHECK WARN [${id}] ${msg}`);
+  if (dj.labelAuditVersion !== 2) {
+    err('dataset', 'unsupported label audit; regenerate with the current generator');
+    return false;
+  }
   const stats = newStats();
   let deepChecked = 0;
   let ghostCrossTotal = 0;
   const seenIds = new Set();
   for (const e of entries) {
     const id = e.id;
+    if (!Number.isInteger(id) || id < 0 || id >= C.nSpectra) err(id, 'id out of range');
     if (seenIds.has(id)) err(id, 'duplicate id');
     seenIds.add(id);
     accumulate(stats, e);
-    const specBuf = readFileSync(join(cfg.spectraDir, `${cfg.padId(id)}.bin`));
+    let specBuf;
+    let labBuf;
+    try {
+      specBuf = readFileSync(join(cfg.spectraDir, `${cfg.padId(id)}.bin`));
+      labBuf = readFileSync(join(cfg.labelsDir, `${cfg.padId(id)}.bin`));
+    } catch (error) {
+      err(id, `cannot read spectrum/label files: ${error.message}`);
+      continue;
+    }
+    if (specBuf.byteLength !== 4 * len || labBuf.byteLength !== len) {
+      if (specBuf.byteLength !== 4 * len) {
+        err(id, `spectrum: expected ${4 * len} bytes, got ${specBuf.byteLength}`);
+      }
+      if (labBuf.byteLength !== len) err(id, `labels: expected ${len} bytes, got ${labBuf.byteLength}`);
+      continue;
+    }
     const spec = new Float32Array(specBuf.buffer, specBuf.byteOffset, len);
-    const labBuf = readFileSync(join(cfg.labelsDir, `${cfg.padId(id)}.bin`));
     const labels = new Uint8Array(labBuf.buffer, labBuf.byteOffset, len);
-    // 1) labels re-derived from the manifest (sub-pixel rule) must match byte for byte
+    const renderPeaks = e.peaks.map(manifestPeakToRender);
+    const { flat: cleanFlat } = renderZ(renderPeaks);
+    const expectedLabelled = auditLabels(renderPeaks, cleanFlat, nx, ny, C.aMin, C.auditSigma);
+    // 1) independently audit targets, then re-derive sub-pixel label bytes
     const expected = new Uint8Array(len);
     const union = new Set();
     const prim = new Map();
-    for (const p of e.peaks) {
-      // rendered but not labelled: no 8σ local maximum of its own
-      if (p.labelled === false) continue;
+    for (const [index, p] of e.peaks.entries()) {
+      const key = Math.round(p.yPts) * nx + Math.round(p.xPts);
+      if (prim.has(key)) err(id, `primary pixel collision @ (${Math.round(p.xPts)}, ${Math.round(p.yPts)})`);
+      prim.set(key, p);
+      const shouldLabel = expectedLabelled.has(renderPeaks[index]);
+      if ((p.labelled !== false) !== shouldLabel) {
+        err(id, `label audit flag mismatch at peak ${index}: expected ${shouldLabel}`);
+      }
+      if (!shouldLabel) continue;
       const cols = axisPixelSet(p.xPts), rows = axisPixelSet(p.yPts);
       for (const row of rows) {
         for (const col of cols) {
@@ -1498,9 +1550,6 @@ function checkDataset() {
           union.add(row * nx + col);
         }
       }
-      const key = Math.round(p.yPts) * nx + Math.round(p.xPts);
-      if (prim.has(key)) err(id, `primary pixel collision @ (${Math.round(p.xPts)}, ${Math.round(p.yPts)})`);
-      prim.set(key, p);
     }
     for (const k of union) expected[k] = 1;
     let mismatch = 0;
@@ -1570,12 +1619,21 @@ function checkDataset() {
       if (ghosts.length) {
         const split = classifyGhosts(e.peaks.map(asGeo));
         if (split.intra > 0) err(id, `${split.intra} intra-unit ghost overlap(s) at dVis<${C.overlap.dVisible}`);
-        if (split.cross > 0) ghostCrossTotal += split.cross;
+        for (const [i, j] of ghosts) {
+          const a = e.peaks[i], b = e.peaks[j];
+          if (a.clusterId >= 0 && a.clusterId === b.clusterId) continue;
+          const weak = a.A <= b.A ? i : j;
+          if (expectedLabelled.has(renderPeaks[weak])) {
+            err(id, `cross-unit ghost target at peak ${weak}`);
+          } else {
+            ghostCrossTotal++;
+          }
+        }
       }
     }
     // 6) deep regen (first 3 spectra): clean render + noise reproduce the file
     if (deepChecked < 3) {
-      const { flat } = renderZ(e.peaks.map(manifestPeakToRender));
+      const flat = cleanFlat;
       if (e.noise) {
         const noise = createRandomArray({
           distribution: e.noise.distribution, seed: e.noise.seed,
@@ -1614,18 +1672,35 @@ function checkDataset() {
   if (ghostCrossTotal > 0) {
     warn(
       'dataset',
-      `${ghostCrossTotal} accidental overlap(s) between different units break the visibility invariant (not a failure: they are unrelated coincident lines, reported in the summary)`,
+      `${ghostCrossTotal} accidental cross-unit overlap(s) have an unlabelled weaker peak (reported, not a ghost target)`,
     );
   }
 
   // dataset-level checks
   if (seenIds.size !== C.nSpectra) err('dataset', `expected ${C.nSpectra} spectra, manifest has ${seenIds.size}`);
+  for (let id = 0; id < C.nSpectra; id++) {
+    if (!seenIds.has(id)) err('dataset', `manifest missing id ${id}`);
+  }
   for (const key of ['PG', 'PL', 'MIX']) {
     if (stats.classes[key] !== dj.classes[key]) err('dataset', `class ${key}: ${stats.classes[key]} ≠ ${dj.classes[key]}`);
   }
-  if (dj.split.nTrain + dj.split.nVal !== C.nSpectra) err('dataset', 'split sizes inconsistent');
-  const trainSet = new Set(dj.split.train);
-  for (const v of dj.split.val) if (trainSet.has(v)) err('dataset', 'split overlap');
+  const { train, val, nTrain, nVal } = dj.split;
+  if (!Array.isArray(train) || !Array.isArray(val)) {
+    err('dataset', 'split train/val must be arrays');
+  } else {
+    if (nTrain !== train.length || nVal !== val.length || nTrain + nVal !== C.nSpectra) {
+      err('dataset', 'split declared/actual sizes inconsistent');
+    }
+    const splitIds = new Set();
+    for (const id of [...train, ...val]) {
+      if (!Number.isInteger(id) || id < 0 || id >= C.nSpectra) err('dataset', `split id ${id} out of range`);
+      if (splitIds.has(id)) err('dataset', `split duplicate id ${id}`);
+      splitIds.add(id);
+    }
+    for (let id = 0; id < C.nSpectra; id++) {
+      if (!splitIds.has(id)) err('dataset', `split missing id ${id}`);
+    }
+  }
   if (entries.length >= 50) {
     const tot = Math.max(1, stats.peaks);
     const target = {
@@ -1650,19 +1725,24 @@ function checkDataset() {
 
 // ─────────────────────────────────── main ───────────────────────────────────
 let cfg; // effective config (assigned before any function runs)
-let cli;
-try {
-  cli = parseCLI(process.argv.slice(2));
-} catch (e) {
-  console.error(e.message);
-  usage();
-  process.exit(1);
-}
-if (cli.help) { usage(); process.exit(0); }
-cfg = buildConfig(cli);
-if (cli.check && cli.n === undefined) {
-  process.exitCode = checkDataset() ? 0 : 1;
-} else {
-  generateDataset();
-  process.exitCode = checkDataset() ? 0 : 1;
+
+export { auditLabels };
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  let cli;
+  try {
+    cli = parseCLI(process.argv.slice(2));
+    if (cli.help) { usage(); process.exit(0); }
+    cfg = buildConfig(cli);
+  } catch (e) {
+    console.error(e.message);
+    usage();
+    process.exit(1);
+  }
+  if (cli.check && cli.n === undefined) {
+    process.exitCode = checkDataset() ? 0 : 1;
+  } else {
+    generateDataset();
+    process.exitCode = checkDataset() ? 0 : 1;
+  }
 }

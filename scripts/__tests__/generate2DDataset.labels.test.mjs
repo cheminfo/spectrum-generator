@@ -5,16 +5,17 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Spectrum2DGenerator } from 'spectrum-generator';
+import { auditLabels } from '../generate2DDataset.mjs';
 
 /**
  * Test: "are the label=1 pixels really on top of the peaks?"
  *
- * Labels in generate2DDataset.mjs are derived ONLY from peak metadata (sub-pixel
- * rule 0.25/0.75 per axis, cross product => 1/2/4 px per peak), never from the
- * signal. These tests verify, against the actually rendered spectra, that:
+ * Target membership is audited on the clean signal; label geometry then uses only
+ * peak metadata (sub-pixel rule 0.25/0.75 per axis, cross product => 1/2/4 px).
+ * These tests verify, against the actually rendered spectra, that:
  *
- *   1. labels/*.bin bytes match exactly the sub-pixel rule re-derived from the
- *      manifest (no transposed row/col, no stale positions).
+ *   1. labels/*.bin bytes match exactly the sub-pixel rule re-derived from each
+ *      labelled manifest peak (no transposed row/col, no stale positions).
  *   2. For EVERY peak, the argmax of its own rendered profile (peak rendered
  *      alone) lies inside its label pixel set — the mathematical core of
  *      "label on top of the peak", immune to overlap contamination.
@@ -35,14 +36,16 @@ const scriptPath = fileURLToPath(new URL('../generate2DDataset.mjs', import.meta
 
 const CLI_ARGS = [
   '--n', '2',
-  '--peaks', '32',
-  '--nb', '256x128',
+  '--peaks', '100',
+  '--nb', '512x256',
   '--seed', '7',
 ];
 
 let outDir;
+let outDirNoNoise;
 let dj;
 let entries;
+let entriesNoNoise;
 
 function grid() {
   return { nx: dj.grid.x, ny: dj.grid.y, len: dj.grid.x * dj.grid.y };
@@ -64,10 +67,20 @@ beforeAll(() => {
     .trim()
     .split('\n')
     .map((line) => JSON.parse(line));
+  outDirNoNoise = mkdtempSync(join(tmpdir(), 'jres-labels-no-noise-'));
+  execFileSync('node', [scriptPath, ...CLI_ARGS, '--noise', 'off', '--out', outDirNoNoise], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  entriesNoNoise = readFileSync(join(outDirNoNoise, 'manifest.jsonl'), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
 }, 120_000);
 
 afterAll(() => {
   rmSync(outDir, { recursive: true, force: true });
+  rmSync(outDirNoNoise, { recursive: true, force: true });
 });
 
 // ─────────────────────────── helpers ───────────────────────────
@@ -99,7 +112,7 @@ function render(paramsList, nx, ny) {
         y: p.yPts,
         z: p.A,
         fwhm: { x: p.gammaX, y: p.gammaY },
-        shape: { kind: 'pseudoVoigt', mu: { x: p.muXLib, y: p.muYLib } },
+        shape: { kind: 'gaussian' },
       },
       { factor: { x: p.factor.x, y: p.factor.y } },
     );
@@ -144,6 +157,26 @@ function maxOverPixelSet(flat, nx, keys) {
 
 // ─────────────────────────── tests ───────────────────────────
 describe('generate2DDataset labels on top of peaks', () => {
+  it('assigns a shared maximum to only the nearest peak', () => {
+    const owner = { x: 2, y: 2, A: 1 };
+    const neighbour = { x: 2.6, y: 2, A: 0.1 };
+    const flat = new Float64Array(25);
+    flat[2 * 5 + 2] = 10;
+    expect([...auditLabels([owner, neighbour], flat, 5, 5, 1, 8)]).toEqual([owner]);
+  });
+
+  it('keeps labels and manifest audit flags independent of output noise', () => {
+    for (const [i, entry] of entries.entries()) {
+      const name = `${padId(entry.id)}.bin`;
+      expect(readFileSync(join(outDirNoNoise, 'labels', name)))
+        .toEqual(readFileSync(join(outDir, 'labels', name)));
+      expect(entriesNoNoise[i].peaks.map((p) => p.labelled))
+        .toEqual(entry.peaks.map((p) => p.labelled));
+      expect(entriesNoNoise[i].peaks.map((p) => [p.xPts, p.yPts, p.A]))
+        .toEqual(entry.peaks.map((p) => [p.xPts, p.yPts, p.A]));
+    }
+  });
+
   it('generates the dataset and re-derives labels byte-for-byte from the sub-pixel rule', () => {
     const { nx, ny, len } = grid();
     expect(entries.length).toBe(2);
@@ -151,6 +184,7 @@ describe('generate2DDataset labels on top of peaks', () => {
       const labels = loadLabels(join(outDir, 'labels', `${padId(e.id)}.bin`), len);
       const expected = new Uint8Array(len);
       for (const p of e.peaks) {
+        if (p.labelled === false) continue;
         for (const [row, col] of p.pixelSet) {
           expect(row).toBeGreaterThanOrEqual(0);
           expect(row).toBeLessThan(ny);
@@ -233,7 +267,7 @@ describe('generate2DDataset labels on top of peaks', () => {
       const spec = loadFloat32(join(outDir, 'spectra', `${padId(e.id)}.bin`), len);
       let checked = 0;
       for (const p of e.peaks) {
-        if (p.group !== 'isolated' || p.A < 20 * specSd) continue;
+        if (p.labelled === false || p.group !== 'isolated' || p.A < 20 * specSd) continue;
         const row = Math.round(p.yPts);
         const col = Math.round(p.xPts);
         const keys = pixelSetKeys(p);

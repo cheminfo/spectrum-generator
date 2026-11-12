@@ -1,3 +1,3 @@
 // Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
-exports[`generate2DDataset end-to-end regression > golden: manifest digest is unchanged (update with \`vitest -u\` on purpose) 1`] = `"1977ce1fd78f12b960bb8bbf72ada1b9860741c2278a6702586fb19326af6988"`;
+exports[`generate2DDataset end-to-end regression > golden: manifest digest is unchanged (update with \`vitest -u\` on purpose) 1`] = `"3026702a5e4af87fbf385e688bbbe18cc012fb6c38f637d2d6e704068d090ad6"`;

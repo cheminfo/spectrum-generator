@@ -1,6 +1,6 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,11 +31,11 @@ const scriptPath = fileURLToPath(new URL('../generate2DDataset.mjs', import.meta
 
 // Small but structurally complete: every group kind + multiplet + sentinel.
 // Bump these numbers locally (e.g. --n 10) when debugging a failure.
-const CLI_ARGS = ['--n', '2', '--peaks', '32', '--nb', '256x128', '--seed', '7'];
+const CLI_ARGS = ['--n', '2', '--peaks', '100', '--nb', '512x256', '--seed', '7'];
 
 const REQUIRED_PEAK_FIELDS = [
   'xPts', 'yPts', 'col', 'row', 'A', 'gammaX', 'gammaY', 'etaX', 'etaY',
-  'muXLib', 'muYLib', 'factor', 'group', 'clusterId', 'lineIdx', 'pixelSet',
+  'muXLib', 'muYLib', 'factor', 'group', 'clusterId', 'lineIdx', 'pixelSet', 'labelled',
 ];
 const REQUIRED_OVERLAP_FIELDS = [
   'i', 'j', 'group', 'guaranteed', 'type', 'axis',
@@ -119,6 +119,22 @@ function loadDataset(dir) {
   return { dj, nx, ny, len, spectra, labels };
 }
 
+function expectCheckFailure(mutate, message) {
+  const dir = mkdtempSync(join(tmpdir(), 'jres-corrupt-'));
+  try {
+    cpSync(dirA, dir, { recursive: true });
+    mutate(dir);
+    const result = spawnSync('node', [scriptPath, '--check', '--out', dir], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    });
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}\n${result.stderr}`).toMatch(message);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // ─────────────────────────── tests ───────────────────────────
 describe('generate2DDataset end-to-end regression', () => {
   it('runs the full pipeline and its built-in --check passes', () => {
@@ -190,6 +206,7 @@ describe('generate2DDataset end-to-end regression', () => {
       // labels: byte-exact sub-pixel rule
       const expected = new Uint8Array(len);
       for (const p of e.peaks) {
+        if (p.labelled === false) continue;
         for (const [row, col] of p.pixelSet) expected[row * nx + col] = 1;
       }
       const lab = new Uint8Array(
@@ -217,5 +234,64 @@ describe('generate2DDataset end-to-end regression', () => {
       expect(g.ratioW).toBeGreaterThanOrEqual(dj.config.overlap.hetero.ratioW);
       expect(e.ghostAccidental).toBe(0);
     }
+  });
+
+  it('rejects invalid sentinel quotas and split fractions before writing', () => {
+    for (const [option, expected] of [
+      [['--snr', '85/15/0'], /weakest-band quota/i],
+      [['--split', '1.5'], /--split/i],
+      [['--split', '-0.1'], /--split/i],
+    ]) {
+      const dir = mkdtempSync(join(tmpdir(), 'jres-invalid-'));
+      try {
+        const result = spawnSync('node', [
+          scriptPath, '--n', '1', '--peaks', '100', '--nb', '64x64', '--out', dir, ...option,
+        ], { cwd: repoRoot, encoding: 'utf8' });
+        expect(result.status).toBe(1);
+        expect(result.stderr).toMatch(expected);
+        expect(readdirSync(dir)).toEqual([]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('rejects spectrum and label files with truncated or trailing bytes', () => {
+    for (const kind of ['spectra', 'labels']) {
+      for (const delta of [-1, 1]) {
+        expectCheckFailure((dir) => {
+          const file = join(dir, kind, '0000.bin');
+          const data = readFileSync(file);
+          writeFileSync(file, data.subarray(0, data.length + Math.min(delta, 0)));
+          if (delta > 0) writeFileSync(file, Buffer.concat([data, Buffer.alloc(1)]));
+        }, /expected \d+ bytes/i);
+      }
+    }
+  });
+
+  it('rejects duplicate split IDs even when declared sizes still sum correctly', () => {
+    expectCheckFailure((dir) => {
+      const file = join(dir, 'dataset.json');
+      const dataset = JSON.parse(readFileSync(file, 'utf8'));
+      dataset.split.train = [0, 0];
+      writeFileSync(file, `${JSON.stringify(dataset, null, 2)}\n`);
+    }, /split.*duplicate|duplicate.*split/i);
+  });
+
+  it('recomputes labels instead of trusting a falsified manifest audit flag', () => {
+    expectCheckFailure((dir) => {
+      const manifestPath = join(dir, 'manifest.jsonl');
+      const manifest = readFileSync(manifestPath, 'utf8').trim().split('\n')
+        .map((line) => JSON.parse(line));
+      const peak = manifest[0].peaks.find((p) =>
+        p.group === 'isolated' && p.labelled !== false && p.A > 100 * manifest[0].noise.sd);
+      expect(peak).toBeDefined();
+      peak.labelled = false;
+      writeFileSync(manifestPath, `${manifest.map((e) => JSON.stringify(e)).join('\n')}\n`);
+      const labelPath = join(dir, 'labels', '0000.bin');
+      const labels = readFileSync(labelPath);
+      for (const [row, col] of peak.pixelSet) labels[row * outA.dataset.grid.x + col] = 0;
+      writeFileSync(labelPath, labels);
+    }, /label audit|labelled/i);
   });
 });
