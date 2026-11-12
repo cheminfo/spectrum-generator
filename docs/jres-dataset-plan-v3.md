@@ -511,3 +511,96 @@ ajuste fino sobre n=3 es sobreajuste a la muestra.
    (Una segunda iteración que cambió σ y `rRange` a la vez empeoró la tabla:
    F1 p75 +39.9%, mediana de amplitud 0.0115.)
 4. Repetir hasta que el error residual quede por debajo del ruido de n=30.
+
+### 13.7 Medición sobre la cohorte completa de 500 y ruido de muestreo
+
+Cohorte generada con `scripts/generateJresCohort.sh`: 10 tandas de 50, seeds
+42–51 (los ids vuelven a 0 en cada corrida y `streamSeed(seed, id)` es
+determinista, así que con el mismo seed las tandas serían idénticas). 10 GB en
+disco, `--check` en verde en las 10 tandas.
+
+Medición con `measure_cohort.py` (mrai_p3): mismo estimador para ambos lados
+(máximos 8σ ventana 5×5, FWHM contiguo, borde 2%, agua 4.6–5.0 ppm sólo en los
+reales). **1 004 651 picos sintéticos contra 585 332 reales.**
+
+El ruido se cuantifica por **bootstrap agrupado por espectro** (300 remuestreos
+de los 500 espectros con reemplazo), no por pico: la unidad independiente es el
+espectro, y remuestrear picos trataría un millón de observaciones como
+independientes cuando vienen de 500 realizaciones.
+
+| celda | sintético (n=500) | SE | real (n=300) | SE | desvío | z |
+|---|---|---|---|---|---|---|
+| F1 p25 | 5.6639 | 0.0033 | 5.9907 | 0.0104 | −5.5% | −29.8 |
+| F1 p50 | 7.5930 | 0.0043 | 7.7453 | 0.0071 | −2.0% | −18.4 |
+| F1 p75 | 10.4796 | 0.0076 | 9.7992 | 0.0196 | +6.9% | +32.4 |
+| F2 p25 | 5.8361 | 0.0023 | 5.4429 | 0.0096 | +7.2% | +39.9 |
+| F2 p50 | 7.1156 | 0.0027 | 6.6962 | 0.0056 | +6.3% | +67.3 |
+| F2 p75 | 8.8841 | 0.0039 | 9.2556 | 0.0354 | −4.0% | −10.4 |
+| r p25 | 0.8060 | 0.0004 | 0.7406 | 0.0024 | +8.8% | +26.5 |
+| r p50 | 1.0541 | 0.0006 | 1.1732 | 0.0013 | −10.2% | −85.1 |
+| r p75 | 1.3986 | 0.0008 | 1.5216 | 0.0029 | −8.1% | −41.0 |
+| amplitud p50 | 0.0066 | 0.0001 | 0.0007 | 0.0000 | +819% | +48.9 |
+| amplitud >10% | 0.0280 | 0.0008 | 0.0040 | 0.0001 | +601% | +31.0 |
+
+`z = (sint − real)/SE combinado`; |z| > 2 = fuera del ruido.
+
+**Lectura:** el SE del percentil agrupado es de **0.05% relativo**. Todas las
+celdas quedan fuera del ruido, con |z| entre 10 y 85. No hay ningún desvío que
+pueda atribuirse a muestreo: **el generador está sistemáticamente corrido, no
+submuestreado.**
+
+Cuidado con la interpretación: 0.05% es la precisión con la que se estima el
+percentil *poblacional* con 500 espectros. La dispersión **entre** espectros es
+otra cosa y vale ~1.5–2% (§13.1). O sea: un espectro suelto puede estar 1.5%
+corrido, pero el agregado de 500 está medido a 0.05%. Por eso «criterio de
+parada en el nivel de ruido» tal como está escrito es inalcanzable — el criterio
+práctico razonable es quedar por debajo de la dispersión entre espectros (~2%).
+
+Además, medir la amplitud sobre las 300 reales con el mismo código refinó el
+valor de referencia: la mediana es **0.07%** del máximo (no 0.1%, que venía de
+una estimación más gruesa) y la fracción sobre 10% del máximo es **0.40%**,
+lo que confirma el 0.4% que antes provenía de un único espectro.
+
+### 13.8 Pasadas de recalibración intentadas, y por qué no convergen a mano
+
+**Por qué `r` no se corrige con μ.** El error de r no es de posición sino de
+forma:
+
+| | p25 | p50 | p75 | σ efectiva |
+|---|---|---|---|---|
+| real | 0.7406 | 1.1732 | 1.5216 | **0.533** |
+| sintético | 0.8060 | 1.0541 | 1.3986 | **0.409** |
+
+La σ sintética es 1.30× más chica. Subir μ para llevar el p50 a 1.173 también
+sube el p25, que ya está +8.8% alto: empeora. Hay que subir σ, y ahí el tope
+muerde: con σ ≈ 0.68 y `rRange` en [0.6, 2.0] se trunca el **38%** de las
+extracciones (16% debajo de 0.6, 22% encima de 2.0), lo que vuelve a comprimir
+la distribución. El p95 real de r es 3.75, así que la cota de 2.0 no es inocua:
+**σ y cota no son separables.**
+
+**Γ_F2 tiene el mismo defecto.** σ medida 0.312 contra 0.394 objetivo: 1.26×
+comprimida. Que dos leyes independientes muestren casi el mismo factor de
+compresión (1.26 y 1.30) indica que es una propiedad del **estimador**, no del
+muestreo: la cuantización en píxeles ensancha los picos angostos y el
+solapamiento trunca los anchos.
+
+**La pasada de amplitud empeoró la tabla.** Se probó μ: ln 1e-3 → ln 3e-4
+(50 espectros, seed 60). Resultado: mediana de amplitud 0.0066 → **0.0107**
+(de 9.4× a 13.9× sobre lo real) y arrastró los anchos (F2 p50 +6.3% → +8.6%,
+F1 p75 +6.9% → +9.3%). Dos causas:
+
+1. Bajar μ con un piso de truncamiento en `aMin` **sube** la mediana
+   condicional: la masa que cae debajo del piso se rechaza y la distribución
+   aceptada se renormaliza hacia arriba.
+2. La amplitud **no es separable**: decide qué picos superan 8σ y por lo tanto
+   qué picos entran en la medición de anchos.
+
+Queda revertida; el generador está en el estado que produjo la cohorte de 500.
+
+**Conclusión:** son 5 parámetros acoplados (`mu` y `sigma` de Γ_F2 y de r, más
+la cota de `rRange`) y `Γ_F1 = r·Γ_F2` los mezcla. El procedimiento de §13.6
+—un parámetro por pasada— **no converge** en este sistema; ya había fallado una
+vez por la misma razón. Lo que corresponde es un ajuste conjunto por
+optimización (por ejemplo Nelder–Mead sobre la suma de desvíos logarítmicos
+cuadrados), evaluando con ~20 espectros por iteración para que quepa en el disco
+disponible. Eso queda **pendiente y no ejecutado**.
