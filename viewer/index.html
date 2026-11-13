@@ -49,6 +49,7 @@
   #peaksTable th, #peaksTable td { border:1px solid var(--border); padding:2px 7px; text-align:right; font-variant-numeric:tabular-nums; }
   #peaksTable th { background:#eef2f7; position:sticky; top:0; }
   #peaksTable td.g { text-align:left; }
+  #peaksTable tr:hover { background:#e7eefc; }
   .hint { color:var(--muted); font-size:11px; margin-top:6px; }
 </style>
 </head>
@@ -199,11 +200,13 @@ function updateInfoPanel() {
 }
 function buildPeaksTable(e) {
   const t = $('peaksTable');
+  clearHover(); // the rows are about to be replaced: drop any hover state
   t.innerHTML =
     '<tr><th>#</th><th>grupo</th><th>A</th><th>Γx</th><th>Γy</th>' +
     '<th>ηx</th><th>ηy</th><th>col</th><th>row</th></tr>';
   for (const [k, p] of e.peaks.entries()) {
     const tr = document.createElement('tr');
+    tr.dataset.k = String(k); // peak index, read back by the hover delegation
     tr.innerHTML =
       `<td>${k}</td><td class="g">${p.group}</td>` +
       `<td>${p.A.toPrecision(3)}</td>` +
@@ -382,6 +385,7 @@ function render() {
   }
   drawAxes(ctx, px, py, W, H, m);
   updateRangeInfo();
+  drawHoverBox(); // after clearOverlay(): the hover outline lives on #ov too
 }
 
 // ─────────────────────────── axes & overlays ───────────────────────────
@@ -469,6 +473,74 @@ function zoomToPixels(ax, ay, bx, by) {
   render();
 }
 
+// ─────────────────────────── peaks-table hover ───────────────────────────
+// Hovering a row of #peaksTable zooms the plot onto that peak and outlines it
+// in the overlay. Three variables hold the whole state, so the (delegated)
+// handlers stay cheap with one row per peak (~2700 rows):
+//   hoverK          peak index under the pointer (null = no hover)
+//   hoverPeak       the peak record: box centre + per-axis gamma
+//   hoverSavedView  view to restore on leave (saved once, on the first enter)
+let hoverK = null;
+let hoverPeak = null;
+let hoverSavedView = null;
+
+// Centre a window of half-width h on c, inside [0, n] (shift first, then
+// clamp) and never shorter than zoomToPixels' MIN, so no degenerate zoom.
+function peakWindow(c, h, n) {
+  const MIN = 4;
+  h = Math.max(h, MIN / 2);
+  if (2 * h >= n) return [0, n];
+  let a = c - h, b = c + h;
+  if (a < 0) { b -= a; a = 0; }
+  else if (b > n) { a -= b - n; b = n; }
+  return [Math.max(0, a), b];
+}
+function peakHoverView(p) {
+  const [x0, x1] = peakWindow(p.xPts, Math.max(6, 4 * p.gammaX), GRID.nx);
+  const [y0, y1] = peakWindow(p.yPts, Math.max(6, 4 * p.gammaY), GRID.ny);
+  return { x0, x1, y0, y1 };
+}
+// Blue, hollow rectangle centred on the peak: sides = 2·gamma of each axis in
+// grid units, so it keeps scaling with the current zoom. Called from render()
+// (which clears the overlay) and skipped while a drag-zoom owns the overlay.
+function drawHoverBox() {
+  if (drag || hoverK === null || !hoverPeak || !vp) return;
+  const dpr = window.devicePixelRatio || 1;
+  const ctx = $('ov').getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const X = vp.ox + (hoverPeak.xPts - vp.x0) * vp.scale;
+  const Y = vp.oy + (vp.y1 - hoverPeak.yPts) * vp.scale;
+  const w = 2 * hoverPeak.gammaX * vp.scale, h = 2 * hoverPeak.gammaY * vp.scale;
+  ctx.strokeStyle = '#2563eb'; // --accent · the dashed red one is the drag
+  ctx.setLineDash([]);
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(X - w / 2, Y - h / 2, w, h);
+}
+function enterPeakRow(k) {
+  if (drag || hoverK === k) return; // same row: nothing to redraw
+  const e = byId.get(selectedId);
+  const p = e && e.peaks ? e.peaks[k] : null;
+  if (!p) return;
+  if (hoverK === null) hoverSavedView = { ...view }; // save once, on first enter
+  hoverK = k;
+  hoverPeak = p;
+  view = peakHoverView(p);
+  render(); // clears the overlay and redraws the box on top
+}
+function leavePeakRow() {
+  if (hoverK === null) return;
+  hoverK = null;
+  hoverPeak = null;
+  if (hoverSavedView) { view = hoverSavedView; hoverSavedView = null; }
+  render();
+  if (!drag) clearOverlay(); // render cleared it too; never eat the drag rect
+}
+function clearHover() {
+  hoverK = null;
+  hoverPeak = null;
+  hoverSavedView = null;
+}
+
 // ─────────────────────────── events + init ───────────────────────────
 function bindEvents() {
   $('filter').addEventListener('input', buildSidebar);
@@ -496,6 +568,20 @@ function bindEvents() {
     peaksShown = !peaksShown;
     $('peaksToggle').textContent = peaksShown ? '▾ ocultar picos' : '▸ mostrar picos';
     $('peaksTable').classList.toggle('show', peaksShown);
+  });
+  // hover on the peaks table: one delegated pair for ~2700 rows. mouseover /
+  // mouseout bubble (mouseenter / mouseleave do not), and the relatedTarget
+  // check turns them into a per-row enter/leave.
+  const pt = $('peaksTable');
+  pt.addEventListener('mouseover', (ev) => {
+    const tr = ev.target.closest('tr');
+    if (tr && tr.dataset.k !== undefined) enterPeakRow(Number(tr.dataset.k));
+  });
+  pt.addEventListener('mouseout', (ev) => {
+    const tr = ev.target.closest('tr');
+    if (!tr || tr.dataset.k === undefined) return;
+    if (tr.contains(ev.relatedTarget)) return; // still inside the same row
+    leavePeakRow();
   });
   const cv = $('cv');
   cv.addEventListener('mousedown', (ev) => {
