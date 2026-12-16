@@ -5,11 +5,14 @@ import type {
   NumToNumFn,
   OptionsSG1D,
   PeakOptions,
+  ResolvedPeak,
 } from './BaseSpectrumGenerator.ts';
 import type { Peak1D, PeakSeries } from './types/Peaks1D.ts';
 import addBaseline from './util/addBaseline.ts';
 import type { NoiseOptions } from './util/addNoise.ts';
 import addNoise from './util/addNoise.ts';
+import { assertPeak, assertPeaks } from './util/assertPeaks.ts';
+import { getPeakHalfWidths } from './util/getPeakHalfWidths.ts';
 
 export type {
   NumToNumFn,
@@ -33,7 +36,8 @@ export interface SpectrumOptions {
    */
   peakOptions?: PeakOptions;
   /**
-   * Minimum intensity value.
+   * Points below `threshold` × the highest peak are removed. Every point
+   * above it is returned, unless `peakOptions.factor` narrows the peaks.
    * @default 0
    */
   threshold?: number;
@@ -68,6 +72,10 @@ export class SpectrumGenerator extends BaseSpectrumGenerator {
 
   /**
    * Generates a spectrum from a list of peaks and returns it.
+   *
+   * - With a `threshold`, every point above it is returned: each peak is drawn
+   *   until it falls below `threshold` × the highest peak.
+   * - An explicit `peakOptions.factor` is kept as the window of each peak.
    * @param peaks - List of peaks to add.
    * @param options - Options for spectrum generation.
    * @returns The generated spectrum data.
@@ -76,8 +84,9 @@ export class SpectrumGenerator extends BaseSpectrumGenerator {
     peaks: Peak1D[] | PeakSeries,
     options: SpectrumOptions = {},
   ) {
-    const { noise, baseline, threshold, peakOptions } = options;
-    this.addPeaks(peaks, peakOptions);
+    const { noise, baseline, threshold = 0, peakOptions = {} } = options;
+    const minRelativeHeight = peakOptions.factor === undefined ? threshold : 0;
+    this.drawPeaks(peaks, peakOptions, minRelativeHeight);
     if (baseline) this.addBaseline(baseline);
     if (noise) this.addNoise(noise);
     return this.getSpectrum({ threshold });
@@ -89,29 +98,8 @@ export class SpectrumGenerator extends BaseSpectrumGenerator {
    * @param options - Options for adding peaks.
    * @returns The generator instance.
    */
-  public addPeaks(peaks: Peak1D[] | PeakSeries, options?: PeakOptions) {
-    if (
-      !Array.isArray(peaks) &&
-      (typeof peaks !== 'object' ||
-        peaks.x === undefined ||
-        peaks.y === undefined ||
-        !Array.isArray(peaks.x) ||
-        !Array.isArray(peaks.y) ||
-        peaks.x.length !== peaks.y.length)
-    ) {
-      throw new TypeError(
-        'peaks must be an array or an object containing x[] and y[]',
-      );
-    }
-    if (Array.isArray(peaks)) {
-      for (const peak of peaks) {
-        this.addPeak(peak, options);
-      }
-    } else {
-      for (let i = 0; i < peaks.x.length; i++) {
-        this.addPeak([peaks.x[i], peaks.y[i]], options);
-      }
-    }
+  public addPeaks(peaks: Peak1D[] | PeakSeries, options: PeakOptions = {}) {
+    this.drawPeaks(peaks, options, 0);
     return this;
   }
 
@@ -123,42 +111,56 @@ export class SpectrumGenerator extends BaseSpectrumGenerator {
    * @returns The generator instance.
    */
   public addPeak(peak: Peak1D, options: PeakOptions = {}) {
-    if (Array.isArray(peak) && peak.length < 2) {
-      throw new Error(
-        'peak must be an array with two (or three) values or an object with {x,y,width?}',
-      );
-    }
-    if (
-      !Array.isArray(peak) &&
-      (peak.x === undefined || peak.y === undefined)
-    ) {
-      throw new Error(
-        'peak must be an array with two (or three) values or an object with {x,y,width?}',
-      );
+    this.drawPeaks([peak], options, 0);
+    return this;
+  }
+
+  /**
+   * Draws peaks. Each one is drawn at least until it falls below
+   * `minRelativeHeight` × the highest peak.
+   */
+  private drawPeaks(
+    peaks: Peak1D[] | PeakSeries,
+    options: PeakOptions,
+    minRelativeHeight: number,
+  ) {
+    assertPeaks(peaks);
+    const resolvedPeaks: ResolvedPeak[] = [];
+    if (Array.isArray(peaks)) {
+      for (const peak of peaks) {
+        assertPeak(peak);
+        resolvedPeaks.push(this.resolvePeak(peak, options));
+      }
+    } else {
+      for (let i = 0; i < peaks.x.length; i++) {
+        resolvedPeaks.push(this.resolvePeak([peaks.x[i], peaks.y[i]], options));
+      }
     }
 
-    const {
-      x0,
-      intensity,
-      shapeLeft,
-      shapeRight,
-      widthLeft,
-      widthRight,
-      factor,
-    } = this.resolvePeak(peak, options);
+    let maxHeight = this.maxPeakHeight;
+    for (const peak of resolvedPeaks) {
+      if (peak.intensity > maxHeight) maxHeight = peak.intensity;
+    }
+    for (const peak of resolvedPeaks) {
+      this.drawPeak(peak, minRelativeHeight * maxHeight);
+    }
+  }
 
+  /**
+   * Draws one peak. Every point where it is at least `minHeight` is drawn.
+   */
+  private drawPeak(peak: ResolvedPeak, minHeight: number) {
+    const { x0, intensity, shapeLeft, shapeRight } = peak;
     if (intensity > this.maxPeakHeight) this.maxPeakHeight = intensity;
-
-    const firstValue = x0 - (widthLeft / 2) * factor;
-    const lastValue = x0 + (widthRight / 2) * factor;
+    const halfWidths = getPeakHalfWidths(peak, minHeight);
 
     const firstPoint = Math.max(
       0,
-      Math.floor((firstValue - this.from) / this.interval),
+      Math.floor((x0 - halfWidths.left - this.from) / this.interval),
     );
     const lastPoint = Math.min(
       this.nbPoints - 1,
-      Math.ceil((lastValue - this.from) / this.interval),
+      Math.ceil((x0 + halfWidths.right - this.from) / this.interval),
     );
     const middlePoint = Math.round((x0 - this.from) / this.interval);
 
@@ -176,8 +178,6 @@ export class SpectrumGenerator extends BaseSpectrumGenerator {
     ) {
       this.data.y[index] += intensity * shapeRight.fct(this.data.x[index] - x0);
     }
-
-    return this;
   }
 
   /**

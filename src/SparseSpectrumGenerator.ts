@@ -8,6 +8,7 @@ import type {
   PeakOptions,
 } from './BaseSpectrumGenerator.ts';
 import type { Peak1D, PeakSeries } from './types/Peaks1D.ts';
+import { computeHalfWidth } from './util/computeHalfWidth.ts';
 
 export interface SparseSpectrumOptions {
   /**
@@ -184,27 +185,4 @@ export class SparseSpectrumGenerator extends BaseSpectrumGenerator {
       y: Float64Array.from(yResult),
     };
   }
-}
-
-/**
- * Finds the half-width d at which shape.fct(d) equals the given threshold via
- * binary search. Works for any monotonically decreasing shape function.
- */
-function computeHalfWidth(shape: Shape1DInstance, threshold: number): number {
-  if (threshold <= 0) return Infinity;
-  if (shape.fct(0) <= threshold) return 0;
-  let high = shape.fwhm;
-  while (shape.fct(high) > threshold) {
-    high *= 2;
-  }
-  let low = 0;
-  for (let i = 0; i < 64; i++) {
-    const mid = (low + high) / 2;
-    if (shape.fct(mid) > threshold) {
-      low = mid;
-    } else {
-      high = mid;
-    }
-  }
-  return (low + high) / 2;
 }
