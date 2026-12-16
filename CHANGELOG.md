@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.2.2](https://github.com/cheminfo/spectrum-generator/compare/v8.2.1...v8.2.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* draw each peak down to the threshold ([916db83](https://github.com/cheminfo/spectrum-generator/commit/916db8399be3a1aff92f3ce42e956714c17e702f))
+
 ## [8.2.1](https://github.com/cheminfo/spectrum-generator/compare/v8.2.0...v8.2.1) (2026-06-03)
 
 
